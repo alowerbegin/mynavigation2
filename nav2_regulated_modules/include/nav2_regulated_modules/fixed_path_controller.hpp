@@ -151,6 +151,8 @@ private:
   double direct_tracking_max_yaw_error_ { 0.2617993877991494 };
   double initial_yaw_tolerance_ { 0.05235987755982989 };
   double rotate_to_heading_angular_vel_ { 0.4 };
+  // 曲线跟踪单独保存角速度约束，避免纯旋转调速改变路径跟踪包络。
+  double tracking_angular_vel_limit_ = 0.4;
   double max_angular_accel_ { 0.8 };
   double rotate_to_heading_kp_ { 1.5 };
   double min_approach_linear_velocity_ { 0.005 };

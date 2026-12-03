@@ -3,7 +3,9 @@
 #ifndef NAV2_REGULATED_MODULES__CHASSIS_CONTROL_SUBSCRIBER_HPP_
 #define NAV2_REGULATED_MODULES__CHASSIS_CONTROL_SUBSCRIBER_HPP_
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -58,6 +60,8 @@ public:
         } else {
             sm_ = std::abs(sm);
             am_ = std::abs(am);
+            // 接收端已按遥控硬上限校验；正常加速保留本条请求，不被 update 的旧默认值覆盖。
+            norm_accel_amax_ = am_;
             d_ = std::max(-1.0, std::min(1.0, sm/sm_));
         }
         if (sc_ * d_ < 0.0 && std::abs(sc_) > 1e-6) {
@@ -75,89 +79,41 @@ public:
         }
     }
 
-    // 每次推进 dt_ 秒，选择 jerk 后积分并限制加速度，再用梯形积分更新速度。
-    // 周期起始达到目标时清零导数，积分越界时先钳制速度，下一周期再清理导数。
-    double update() {
-        // vg 是带方向目标速度，sc_ 是当前规划速度；两者差值不等于实测跟踪误差。
-        double vg = d_ * sm_;
-
-        if (std::abs(sc_ - vg) <= 1e-6 ) {
-            sc_ = vg;
+    // 由速度误差给出可收回加速度的目标，再按 jerk 渐变；不截断当前速度到新目标。
+    // 加速也遵守较小的加／减速 jerk，给松键时回收已有加速度保留余量。
+    double update()
+    {
+        const double target = d_ * sm_;
+        const double error = target - sc_;
+        const double previous_velocity = sc_;
+        const double previous_acceleration = ac_;
+        const bool speeding_up = sc_ * target >= 0.0 && std::abs(sc_) < std::abs(target);
+        am_ = prestate_emrg ? emrg_amax_ : speeding_up ? norm_accel_amax_ : norm_decel_amax_;
+        jm_ = prestate_emrg ? emrg_jmax_ : std::min(norm_accel_jmax_, norm_decel_jmax_);
+        // 只在速度与加速度均足够小时收尾；阈值随周期和 jerk 缩放，避免尾段硬截断。
+        const double velocity_tolerance = 0.25 * jm_ * dt_ * dt_;
+        const double acceleration_tolerance = 0.25 * jm_ * dt_;
+        if (std::abs(error) <= velocity_tolerance && std::abs(ac_) <= acceleration_tolerance)
+        {
+            sc_ = target;
             ac_ = 0.0;
-            jc_ = 0.0;
+            jc_ = (ac_ - previous_acceleration) / dt_;
             return sc_;
         }
-        
-        if (std::abs(ac_) < 1e-6) {
-            bool is_speeding_up = (sc_ * vg >= 0.0) && (std::abs(sc_) < std::abs(vg));
-            
-            if (is_speeding_up) {
-                am_ = norm_accel_amax_;
-                jm_ = norm_accel_jmax_;
-            } else {
-                am_ = norm_decel_amax_;
-                jm_ = norm_decel_jmax_;
-            }
-        } else {
-            if (sc_ * ac_ >= 0.0) {
-                am_ = norm_accel_amax_;
-                jm_ = norm_accel_jmax_;
-            } else {
-                am_ = norm_decel_amax_;
-                jm_ = norm_decel_jmax_;
-            }
-        }
-
-        double vel_err = vg - sc_;
-        double dr = 0;
-        if( vel_err < -1e-6 ) dr = -1.0;
-        if( vel_err >  1e-6 ) dr =  1.0;
-
-        
-        // 加速度已沿误差方向作用时，估算撤去加速度所需的速度余量 ac_²÷(2×jm_)，决定何时翻转 jerk。
-        if ( dr*ac_>=0.0 && std::abs(vel_err)-0.5*std::abs(ac_*ac_/jm_) <= 1e-4) {
-            if( std::abs(dr) > 1e-6){
-              jc_ =  -dr*jm_;
-            } else {
-              if (ac_ > 0.0) jc_ = -jm_;  
-              if (ac_ < 0.0) jc_ =  jm_;  
-            }
-        } else {
-            if( std::abs(dr) > 1e-6){
-              jc_ =  dr*jm_;
-            }
-            else{
-              if (ac_ > 0.0) jc_ =  jm_;
-              if (ac_ < 0.0) jc_ = -jm_;
-            }
-            
-        }
-
-        double tmp = ac_;
-        ac_ += jc_ * dt_;
-        
-        ac_ = std::max(-am_, std::min(am_, ac_));
-        if( dr*ac_>=0.0 && dr*jc_<=0.0 )
+        // 加速度回零所需的速度余量为 a²÷(2×j)，再给离散积分留出两个周期余量。
+        const double discrete_margin = 2.0 * jm_ * dt_;
+        const double recoverable_acceleration = std::sqrt(discrete_margin * discrete_margin + 2.0 * jm_ * std::abs(error)) - discrete_margin;
+        const double desired_acceleration = std::copysign(std::min(am_, recoverable_acceleration), error);
+        const double acceleration_step = std::clamp(desired_acceleration - ac_, -jm_ * dt_, jm_ * dt_);
+        ac_ += acceleration_step;
+        sc_ = previous_velocity + 0.5 * (previous_acceleration + ac_) * dt_;
+        if (std::abs(target - sc_) <= velocity_tolerance && std::abs(ac_) <= acceleration_tolerance)
         {
-          if( jc_<0.0 ) {
-            ac_ = std::max(ac_, 0.0);
-          }
-          if( jc_>0.0 ) {
-            ac_ = std::min(ac_, 0.0);
-          }
+            sc_ = target;
+            ac_ = 0.0;
         }
-
-        sc_ += 0.5*(tmp + ac_)*dt_ ;
-
-        if (dr >= 1e-6) {
-            sc_ = std::min(sc_, vg);
-        } else if (dr <= -1e-6) {
-            sc_ = std::max(sc_, vg);
-        }
-        else{
-          sc_ = vg;
-        }
-        sc_ = std::max(-sm_, std::min(sm_, sc_));
+        jc_ = (ac_ - previous_acceleration) / dt_;
+        // sm_ 是目标幅值；真正的遥控硬速度上限仍在 publishControl 中约束。
         return sc_;
     }
 
@@ -242,6 +198,8 @@ class ChassisControlSubscriber
   void reset();
   // 检查统一出口是否唯一、遥控是否释放及交接是否完成，已有导航允许合法的新路径请求抢占。
   bool canStartNavigation();
+  // 尝试复制底盘准入依据；保护回调已持锁时返回 busy，日志不得阻塞控制锁。
+  std::string navigationAdmissionSummary(std::chrono::steady_clock::time_point since);
   // 检查两条导航速度输入的零速与静默时间，避免旧通道的迟到非零命令进入下一任务。
   bool navigationOutputStopped(std::chrono::steady_clock::time_point since);
 

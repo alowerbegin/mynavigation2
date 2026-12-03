@@ -319,7 +319,7 @@ regulated_navigator:
     # 底盘线加速度硬上限，单位米每二次方秒。
     chassis_linear_accel_max: 2.0
     # 底盘线减速度硬上限，单位米每二次方秒。
-    chassis_linear_decel_max: 2.0
+    chassis_linear_decel_max: 0.6
     # 底盘默认角加速度上限，单位弧度每二次方秒。
     chassis_default_angular_accel_max: 1.0
     # 底盘角加速度硬上限，单位弧度每二次方秒。
@@ -329,7 +329,7 @@ regulated_navigator:
     # 底盘线加速加加速度上限，单位米每三次方秒。
     chassis_linear_accel_jerk_max: 3.0
     # 底盘线减速加加速度上限，单位米每三次方秒。
-    chassis_linear_decel_jerk_max: 3.0
+    chassis_linear_decel_jerk_max: 1.0
     # 底盘角加速加加速度上限，单位弧度每三次方秒。
     chassis_angular_accel_jerk_max: 3.0
     # 底盘角减速加加速度上限，单位弧度每三次方秒。
@@ -571,7 +571,9 @@ controller_server:
       # 大横向偏差时结束原地对齐的航向容差，3 度，单位弧度。
       initial_yaw_tolerance: 0.05235987755982989
       # 原地对齐角速度，单位弧度每秒。
-      rotate_to_heading_angular_vel: 0.4
+      rotate_to_heading_angular_vel: 0.5
+      # 保持曲线跟踪原角速度包络；纯旋转上限调整不改变此约束，单位弧度每秒。
+      tracking_angular_vel_limit: 0.4
       # 角加速度上限，单位弧度每二次方秒。
       max_angular_accel: 0.8
       # 起点原地对齐角速度比例增益。

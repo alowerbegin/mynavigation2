@@ -138,9 +138,13 @@ private:
   // 构造几何路径、等待 FollowPath，再接管旧任务并计算总长与最小段限速。
   // 车头姿态由切线和方向生成，当前定位不被重置；超过全局速度上限时钳位，不因此自动拒绝 Goal。
   void handleNavigationServiceAccepted(const std::shared_ptr<NavigationServiceHandle> goal);
+  // 只读打印固定路径准入／终止快照，不发送控制命令或更新任务状态。
+  void logFixedPathContext(const std::string & stage, const std::string & reason);
+  void logFixedPathResult(const std::shared_ptr<NavigationServiceHandle> & goal, const std::string & status, const std::string & reason);
+  std::chrono::steady_clock::time_point fixed_feedback_log_since_ = std::chrono::steady_clock::time_point();
   // 检查有限坐标、非重合端点、相邻连接与段类型，再为直线／贝塞尔生成统一采样。
   // 路径位于 global_frame，输出 z=0；按整条方向编码车头姿态，不在这里进行全程碰撞可行性验证。
-  std::optional<nav_msgs::msg::Path> prepareFixedPath(const std::vector<byd_custom_msgs::msg::NaviSegment> & segments);
+  std::optional<nav_msgs::msg::Path> prepareFixedPath(const std::vector<byd_custom_msgs::msg::NaviSegment> & segments, std::string * reason = nullptr);
   // 将两端点扩成共线的四控制点，两个内点分别位于线段的三分之一和三分之二。
   // 因此同一贝塞尔采样器也能处理直线，函数名沿用既有拼写。
   void liner2to4point(const nav_msgs::msg::Path & input_path, nav_msgs::msg::Path & output_path);
@@ -218,8 +222,9 @@ private:
   bool unifiedDrained() const;
   // 检查交接后的有效 MotionState，接收年龄≤反馈超时且线角速度幅值<0.001，同时要求导航输出满足静默窗口。
   bool unifiedStopped() const;
-  // 在接收 Goal 前检查生命周期、交接状态、底盘许可与定位，空闲启动还要求旧请求收口和实测停稳。
-  bool admitUnified(bool lattice);
+  // 接收 Goal 前检查生命周期、交接状态、底盘许可、旧请求收口与定位；固定路径的收尾后新反馈／静默窗口由排队启动检查。
+  // Lattice 继续在接收阶段检查完整停稳条件；两类任务实际启动前均须 unifiedStopped。
+  bool admitUnified(bool lattice, std::string * reason = nullptr);
   // 检查所选通道的 Action 可发现性及最近一秒内的 Active 状态，Lattice 还要求规划服务可用。
   bool executionReady(bool lattice) const;
   // 先轮询状态并处理取消，再等待旧子任务收口和停稳，最后启动仍有效的待执行 Goal。返回 true 表示本周期由交接流程接管。
@@ -227,7 +232,7 @@ private:
   // 异步轮询两条执行通道的生命周期状态，超时请求从客户端移除，失效缓存按未激活处理。
   void pollExecutionStates();
   // 只处理尚未启动的 Goal，已请求取消的句柄返回 CANCELED；内部撤销返回 ABORTED，固定路径句柄收口后清空待执行路径。
-  void finishPending(bool client_cancel);
+  void finishPending(bool client_cancel, const std::string & reason = "内部撤销排队任务");
   // 将已取消任务的上层句柄报告为 CANCELED 或 ABORTED，再清理任务快照。正常激活期间由交接监控调用。
   void finishCancellation();
   void startFixedPath(const std::shared_ptr<NavigationServiceHandle> & goal,

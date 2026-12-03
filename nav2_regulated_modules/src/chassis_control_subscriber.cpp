@@ -114,6 +114,12 @@ void ChassisControlSubscriber::onChassisControl(const byd_custom_msgs::msg::Chas
     last_command_tmie_ = std::chrono::steady_clock::now();
     target_command_ = command;
     has_command_ = true;
+    // 遥控自身的续发／松键零速沿用当前曲线；STOPPING 不重新进入硬零交接。
+    if (config_.unified_output && authority_ == Authority::STOPPING)
+    {
+      authority_ = Authority::REMOTE;
+      LOG_DEBUG("遥控减速期间更新目标，保留规划速度和加速度，不重新交接");
+    }
     if (config_.unified_output && authority_ != Authority::REMOTE && authority_ != Authority::HANDOVER)
     {
       authority_ = Authority::HANDOVER;

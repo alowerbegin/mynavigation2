@@ -2,6 +2,7 @@
 #include "nav2_regulated_modules/chassis_control_subscriber.hpp"
 
 #include <cmath>
+#include <sstream>
 
 #include "spdlog_wrapper.hpp"
 
@@ -34,6 +35,35 @@ bool ChassisControlSubscriber::canStartNavigation()
   }
   // 同一导航控制权内保留原路径抢占语义；遥控释放后的首个任务必须确认已停稳。
   return config_.navigation_active() || (config_.navigation_drained() && motionStopped(motion_state_subscriber_.latestState()));
+}
+
+std::string ChassisControlSubscriber::navigationAdmissionSummary(const std::chrono::steady_clock::time_point since)
+{
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock())
+  {
+    return "snapshot_busy=true，底盘控制锁正在使用，本次日志不等待该锁；不能据此判断准入失败原因";
+  }
+  const auto state = motion_state_subscriber_.latestState();
+  const auto time = std::chrono::steady_clock::now();
+  const double feedback_age = state.valid ? std::chrono::duration<double>(time - state.receive_time).count() : -1.0;
+  const double command_age = has_command_ ? std::chrono::duration<double>(time - last_command_tmie_).count() : -1.0;
+  const char * names[] =
+  {
+    "IDLE", "NAVIGATION", "HANDOVER", "REMOTE", "STOPPING"
+  };
+  const auto quiet_window = std::chrono::milliseconds(200);
+  bool navigation_quiet = since + quiet_window <= time;
+  for (const auto & sample : channel_velocity_)
+  {
+    if (sample.last_nonzero + quiet_window > time || (!sample.stopped && sample.received != std::chrono::steady_clock::time_point()))
+    {
+      navigation_quiet = false;
+    }
+  }
+  std::ostringstream summary;
+  summary << std::boolalpha << "active=" << active_ << ", authority=" << names[static_cast<unsigned int>(authority_)] << ", unified_output=" << config_.unified_output << ", output_topic=" << config_.output_topic << ", output_publishers=" << node_.count_publishers(config_.output_topic) << ", motion_valid=" << state.valid << ", motion_age_s=" << feedback_age << ", motion_timeout_s=" << config_.motion_state_timeout << ", v_mps=" << state.linear_velocity << ", w_radps=" << state.angular_velocity << ", stopped=" << motionStopped(state) << ", has_remote_command=" << has_command_ << ", remote_age_s=" << command_age << ", remote_timeout_s=" << config_.command_timeout << ", navigation_quiet=" << navigation_quiet;
+  return summary.str();
 }
 
 // 检查两条导航速度输入的零速与静默时间，避免旧通道的迟到非零命令进入下一任务。

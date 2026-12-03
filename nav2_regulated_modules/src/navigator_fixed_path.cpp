@@ -17,14 +17,76 @@
 namespace nav2_regulated_modules
 {
 
+// 快照按需查询，不调用准入函数或修改定位历史；年龄与速度均为观测值。
+void RegulatedNavigator::logFixedPathContext(const std::string & stage, const std::string & reason)
+{
+  const auto time = std::chrono::steady_clock::now();
+  const auto feedback = motion_state_subscriber_ ? motion_state_subscriber_->latestState() : MotionStateSnapshot();
+  const double feedback_age = feedback.valid ? std::chrono::duration<double>(time - feedback.receive_time).count() : -1.0;
+  LOG_INFO("固定路径诊断：stage={}，reason={}，active={}，current_generation={}，task_id={}，task_type={}，state={}，pending_fixed={}，pending_pose={}，cancel_requested={}，outstanding_plan={}，outstanding_fixed_follow={}，outstanding_lattice_follow={}，feedback_valid={}，feedback_age_s={:.3f}，feedback_v={:.6f}m/s，feedback_w={:.6f}rad/s，feedback_after_handover={}", stage, reason, active_, task_.generation, task_.task_id, static_cast<int>(task_.type), static_cast<int>(task_.state), static_cast<bool>(pending_fixed_), static_cast<bool>(pending_pose_), cancel_requested_, outstanding_plans_, fixed_path_outstanding_follows_, frozen_outstanding_follows_, feedback.valid, feedback_age, feedback.linear_velocity, feedback.angular_velocity, feedback.valid && feedback.receive_time > stopping_since_);
+  LOG_INFO("固定路径底盘准入：stage={}，{}", stage, chassis_control_subscriber_ ? chassis_control_subscriber_->navigationAdmissionSummary(stopping_since_) : "底盘订阅器不存在");
+  LOG_INFO("固定路径执行通道：stage={}，follow_action={}，follow_ready={}，execution_nodes={}", stage, get_parameter("follow_path_action").as_string(), follow_client_ && follow_client_->action_server_is_ready(), fixed_execution_.size());
+  for (const auto & node : fixed_execution_)
+  {
+    const double response_age = node.last_response == std::chrono::steady_clock::time_point() ? -1.0 : std::chrono::duration<double>(time - node.last_response).count();
+    LOG_INFO("固定路径生命周期：stage={}，service={}，service_ready={}，active={}，last_response_age_s={:.3f}，request_pending={}，required_age_s<=1.000", stage, node.client->get_service_name(), node.client->service_is_ready(), node.active, response_age, node.request.has_value());
+  }
+  if (!tf_buffer_)
+  {
+    LOG_WARN("固定路径 TF：stage={}，{} -> {}，TF 缓存不存在", stage, global_frame_, robot_base_frame_);
+    return;
+  }
+  try
+  {
+    const auto transform = tf_buffer_->lookupTransform(global_frame_, robot_base_frame_, tf2::TimePointZero);
+    const double age = (now() - rclcpp::Time(transform.header.stamp, get_clock()->get_clock_type())).seconds();
+    const double x = transform.transform.translation.x;
+    const double y = transform.transform.translation.y;
+    const double yaw = tf2::getYaw(transform.transform.rotation);
+    const bool has_active_fixed = task_.type == TaskType::NAVIGATION_SERVICE;
+    const double goal_error = has_active_fixed ? std::hypot(x - task_.goal.pose.position.x, y - task_.goal.pose.position.y) : -1.0;
+    LOG_INFO("固定路径 TF：stage={}，{} -> {}，pose=({:.6f},{:.6f},yaw={:.6f})，source_age_s={:.3f}，active_goal_xy_error_m={:.6f}，此误差仅基于当前定位", stage, global_frame_, robot_base_frame_, x, y, yaw, age, goal_error);
+  }
+  catch (const tf2::TransformException & error)
+  {
+    LOG_WARN("固定路径 TF：stage={}，{} -> {} 查询失败，detail={}", stage, global_frame_, robot_base_frame_, error.what());
+  }
+}
+
+void RegulatedNavigator::logFixedPathResult(const std::shared_ptr<NavigationServiceHandle> & goal, const std::string & status, const std::string & reason)
+{
+  if (!goal)
+  {
+    return;
+  }
+  const bool started = goal == active_navigation_service_goal_;
+  const bool succeeded = status == "SUCCEEDED";
+  const double elapsed = started ? (now() - task_.start_time).seconds() : -1.0;
+  const auto uuid = rclcpp_action::to_string(goal->get_goal_id());
+  LOG_INFO("固定路径 Action 终态：uuid={}，task_id={}，status={}，finish={}，started={}，execution_generation={}，current_generation={}，elapsed_s={:.3f}，reason={}", uuid, goal->get_goal()->task_id, status, succeeded, started, started ? task_.generation : 0, task_.generation, elapsed, reason);
+  if (started)
+  {
+    LOG_INFO("固定路径终态详情：uuid={}，direction={}，segments={}，path_points={}，total_length_m={:.6f}，remaining_m={:.6f}，progress={:.6f}，speed_limit_mps={:.6f}，recoveries={}，follow_sequence={}", uuid, task_.motion_direction, goal->get_goal()->navi_segment.size(), task_.active_path.poses.size(), task_.total_path_length, task_.distance_remaining, task_.progress, task_.requested_speed, task_.recovery_count, follow_sequence_);
+  }
+  logFixedPathContext("RESULT_" + status, reason);
+}
+
 // 检查有限坐标、非重合端点、相邻连接与段类型，再为直线／贝塞尔生成统一采样。
 // 路径位于 global_frame，输出 z=0；按整条方向编码车头姿态，不在这里进行全程碰撞可行性验证。
-std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const std::vector<byd_custom_msgs::msg::NaviSegment> & segments)
+std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const std::vector<byd_custom_msgs::msg::NaviSegment> & segments, std::string * reason)
 {
+  const auto invalid = [reason](const std::string & message) -> std::optional<nav_msgs::msg::Path>
+  {
+    if (reason)
+    {
+      *reason = message;
+    }
+    LOG_ERROR("固定路径生成失败：reason={}", message);
+    return std::nullopt;
+  };
   if (segments.empty())
   {
-    LOG_ERROR("导航服务至少需要一个有效分段");
-    return std::nullopt;
+    return invalid("EMPTY_SEGMENTS：至少需要一个有效分段");
   }
 
   nav_msgs::msg::Path output;
@@ -51,15 +113,13 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
     const auto & input = segments[index];
     if (!valid_point(input.node1) || !valid_point(input.node2) || !valid_point(input.control_pos1) || !valid_point(input.control_pos2))
     {
-      LOG_ERROR("导航服务第 {} 段包含非有限坐标", index);
-      return std::nullopt;
+      return invalid("NONFINITE_COORDINATES：第 " + std::to_string(index) + " 段包含 NaN／Inf 坐标");
     }
     const double endpoint_delta_x = input.node2.x - input.node1.x;
     const double endpoint_delta_y = input.node2.y - input.node1.y;
     if (endpoint_delta_x * endpoint_delta_x + endpoint_delta_y * endpoint_delta_y <= distance_tolerance * distance_tolerance)
     {
-      LOG_ERROR("导航服务第 {} 段起终点重合", index);
-      return std::nullopt;
+      return invalid("COINCIDENT_ENDPOINTS：第 " + std::to_string(index) + " 段起终点距离不大于 0.001m");
     }
     if (index > 0)
     {
@@ -67,8 +127,7 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
       const double join_delta_y = input.node1.y - segments[index - 1].node2.y;
       if (join_delta_x * join_delta_x + join_delta_y * join_delta_y > distance_tolerance * distance_tolerance)
       {
-        LOG_ERROR("导航服务第 {} 段与前一段不连续", index);
-        return std::nullopt;
+        return invalid("DISCONNECTED_SEGMENTS：第 " + std::to_string(index) + " 段起点与前段终点距离超过 0.001m");
       }
     }
     nav_msgs::msg::Path four_points;
@@ -90,15 +149,13 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
     }
     else
     {
-      LOG_ERROR("导航服务第 {} 段类型 {} 不受支持", index, input.segment_type);
-      return std::nullopt;
+      return invalid("UNSUPPORTED_SEGMENT_TYPE：第 " + std::to_string(index) + " 段类型=" + std::to_string(input.segment_type) + "，仅支持直线 1／贝塞尔 2");
     }
     nav_msgs::msg::Path bezier_points;
     generateBezierUniformPoints(four_points, fixed_path_step_, bezier_points);
     if (bezier_points.poses.empty())
     {
-      LOG_ERROR("导航服务第 {} 段插值失败", index);
-      return std::nullopt;
+      return invalid("INTERPOLATION_FAILED：第 " + std::to_string(index) + " 段未生成路径点");
     }
     if (!output.poses.empty())
     {
@@ -108,8 +165,7 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
   }
   if (output.poses.size() < 2)
   {
-    LOG_ERROR("导航服务生成的路径点不足两个");
-    return std::nullopt;
+    return invalid("INSUFFICIENT_POINTS：生成的路径点不足两个");
   }
   // 同向约束先由 Goal 校验保证；每个点写的是车体朝向，而不是直接把速度设成负值。
   const bool backward = segments.front().motion_direction == byd_custom_msgs::msg::NaviSegment::MOTION_DIRECTION_BACKWARD;
@@ -121,8 +177,7 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
     const double tangent_y = output.poses[next_index].pose.position.y - output.poses[previous_index].pose.position.y;
     if (std::hypot(tangent_x, tangent_y) <= 1e-9)
     {
-      LOG_ERROR("固定路径第 {} 个路径点无法计算有效切线", index);
-      return std::nullopt;
+      return invalid("INVALID_TANGENT：第 " + std::to_string(index) + " 个路径点无法计算有效切线");
     }
     const double vehicle_yaw = std::atan2(tangent_y, tangent_x) + (backward ? M_PI : 0.0);
     tf2::Quaternion orientation;
@@ -139,21 +194,33 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::prepareFixedPath(const st
 
 // 固定路径 Goal 要求节点激活、底盘准入、分段非空、全段同向且 max_speed 有限为正。
 // 几何连续性检查在接受后的 prepareFixedPath，故部分几何错误会以已接受后 ABORTED 结束。
-rclcpp_action::GoalResponse RegulatedNavigator::handleNavigationServiceGoal(const rclcpp_action::GoalUUID &, const std::shared_ptr<const NavigationService::Goal> goal)
+rclcpp_action::GoalResponse RegulatedNavigator::handleNavigationServiceGoal(const rclcpp_action::GoalUUID & uuid, const std::shared_ptr<const NavigationService::Goal> goal)
 {
+  const auto id = rclcpp_action::to_string(uuid);
+  LOG_INFO("收到固定路径 Action：uuid={}，task_id={}，action={}，segments={}，current_generation={}，current_task_id={}，current_state={}", id, goal->task_id, navigation_service_action_, goal->navi_segment.size(), task_.generation, task_.task_id, static_cast<int>(task_.state));
+  for (std::size_t index = 0; index < goal->navi_segment.size(); ++index)
+  {
+    const auto & segment = goal->navi_segment[index];
+    LOG_INFO("固定路径请求分段：uuid={}，task_id={}，index={}，segment_id={}，segment_name={}，segment_type={}，motion_direction={}，max_speed={}m/s，max_load_speed={}m/s，dwell_time={}，node1=({},{},{})，node2=({},{},{})，control1=({},{},{})，control2=({},{},{})；当前不按 max_load_speed／dwell_time 调度", id, goal->task_id, index, segment.segment_id, segment.segment_name, segment.segment_type, segment.motion_direction, segment.max_speed, segment.max_load_speed, segment.dwell_time, segment.node1.x, segment.node1.y, segment.node1.z, segment.node2.x, segment.node2.y, segment.node2.z, segment.control_pos1.x, segment.control_pos1.y, segment.control_pos1.z, segment.control_pos2.x, segment.control_pos2.y, segment.control_pos2.z);
+  }
+  const auto reject = [&](const std::string & reason)
+  {
+    LOG_WARN("固定路径 Action 拒绝：uuid={}，task_id={}，decision=REJECT，reason={}；Goal 未接受，不发送 finish 结果", id, goal->task_id, reason);
+    logFixedPathContext("GOAL_REJECT", reason);
+    return rclcpp_action::GoalResponse::REJECT;
+  };
   if (!active_ || goal->navi_segment.empty())
   {
-    LOG_WARN("拒绝 NavigationService Goal：节点未激活或分段数组为空");
-    return rclcpp_action::GoalResponse::REJECT;
+    return reject(!active_ ? "NODE_INACTIVE：导航器未激活" : "EMPTY_SEGMENTS：分段数组为空");
   }
   if (!chassis_control_subscriber_ || !chassis_control_subscriber_->canStartNavigation())
   {
-    LOG_WARN("拒绝 NavigationService Goal：遥控占用、交接未完成、出口冲突或无新鲜停稳反馈");
-    return rclcpp_action::GoalResponse::REJECT;
+    return reject("CHASSIS_NOT_READY：遥控占用、交接未完成、出口冲突或无新鲜停稳反馈");
   }
-  if (!admitUnified(false))
+  std::string admission_reason;
+  if (!admitUnified(false, &admission_reason))
   {
-    return rclcpp_action::GoalResponse::REJECT;
+    return reject(admission_reason);
   }
   const uint8_t requested_direction = goal->navi_segment.front().motion_direction;
   for (std::size_t index = 0; index < goal->navi_segment.size(); ++index)
@@ -162,19 +229,20 @@ rclcpp_action::GoalResponse RegulatedNavigator::handleNavigationServiceGoal(cons
     if (segment.motion_direction != byd_custom_msgs::msg::NaviSegment::MOTION_DIRECTION_FORWARD && segment.motion_direction != byd_custom_msgs::msg::NaviSegment::MOTION_DIRECTION_BACKWARD)
     {
       LOG_WARN("拒绝 NavigationService Goal：第 {} 段 motion_direction={} 无效，仅支持 1 前进或 2 倒车", index, segment.motion_direction);
-      return rclcpp_action::GoalResponse::REJECT;
+      return reject("INVALID_DIRECTION：第 " + std::to_string(index) + " 段方向不是 1 或 2");
     }
     if (segment.motion_direction != requested_direction)
     {
       LOG_WARN("拒绝 NavigationService Goal：当前仅支持整条 Action 使用同一运动方向，第 {} 段方向={}，首段方向={}", index, segment.motion_direction, requested_direction);
-      return rclcpp_action::GoalResponse::REJECT;
+      return reject("MIXED_DIRECTION：第 " + std::to_string(index) + " 段方向与首段不一致");
     }
     if (!std::isfinite(static_cast<double>(segment.max_speed)) || segment.max_speed <= 0.0F)
     {
       LOG_WARN("拒绝 NavigationService Goal：第 {} 段 max_speed={}，必须为有限正数", index, segment.max_speed);
-      return rclcpp_action::GoalResponse::REJECT;
+      return reject("INVALID_SPEED：第 " + std::to_string(index) + " 段 max_speed 必须为有限正数");
     }
   }
+  LOG_INFO("固定路径 Action 准入通过：uuid={}，task_id={}，decision=ACCEPT_AND_EXECUTE，仅表示接收；后续仍需路径生成、排队及启动前完整交接检查", id, goal->task_id);
   return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
 }
 
@@ -182,6 +250,7 @@ rclcpp_action::GoalResponse RegulatedNavigator::handleNavigationServiceGoal(cons
 // 返回 ACCEPT 不表示下游取消完成，finish=false 也不能替代轮速停稳证据。
 rclcpp_action::CancelResponse RegulatedNavigator::handleNavigationServiceCancel(const std::shared_ptr<NavigationServiceHandle> goal)
 {
+  LOG_INFO("收到固定路径 Action 取消请求：uuid={}，task_id={}，current_generation={}，matches_pending={}，matches_active={}，仅表示接受取消请求，尚未确认下游终态与停稳", rclcpp_action::to_string(goal->get_goal_id()), goal->get_goal()->task_id, task_.generation, goal == pending_fixed_, goal == active_navigation_service_goal_);
   if (goal == pending_fixed_)
   {
     return rclcpp_action::CancelResponse::ACCEPT;
@@ -198,21 +267,25 @@ rclcpp_action::CancelResponse RegulatedNavigator::handleNavigationServiceCancel(
 // 车头姿态由切线和方向生成，当前定位不被重置；超过全局速度上限时钳位，不因此自动拒绝 Goal。
 void RegulatedNavigator::handleNavigationServiceAccepted(const std::shared_ptr<NavigationServiceHandle> goal)
 {
+  LOG_INFO("固定路径 Action 已接受，开始准备：uuid={}，task_id={}，segments={}", rclcpp_action::to_string(goal->get_goal_id()), goal->get_goal()->task_id, goal->get_goal()->navi_segment.size());
   // Goal 接受与执行回调之间可能先处理遥控，执行前再次确认控制权。
   if (!active_ || !chassis_control_subscriber_ || !chassis_control_subscriber_->canStartNavigation())
   {
     auto result = std::make_shared<NavigationService::Result>();
     result->finish = false;
     goal->abort(result);
+    logFixedPathResult(goal, "ABORTED", "ACCEPTED_AUTHORITY_CHANGED：Goal 接受后节点激活状态或底盘控制权已变化");
     LOG_WARN("NavigationService Goal 接受后控制权已变化，终止该任务");
     return;
   }
-  auto prepared_path = prepareFixedPath(goal->get_goal()->navi_segment);
+  std::string path_reason;
+  auto prepared_path = prepareFixedPath(goal->get_goal()->navi_segment, &path_reason);
   if (!prepared_path)
   {
     auto result = std::make_shared<NavigationService::Result>();
     result->finish = false;
     goal->abort(result);
+    logFixedPathResult(goal, "ABORTED", "PATH_GENERATION_FAILED：" + path_reason);
     LOG_ERROR("NavigationService Goal 已接受但分段路径生成失败");
     return;
   }
@@ -222,18 +295,27 @@ void RegulatedNavigator::handleNavigationServiceAccepted(const std::shared_ptr<N
     auto result = std::make_shared<NavigationService::Result>();
     result->finish = false;
     goal->abort(result);
+    logFixedPathResult(goal, "ABORTED", "FOLLOW_SERVER_UNAVAILABLE：Goal 接受后 FollowPath Action Server 不可用");
     LOG_ERROR("NavigationService Goal 已接受但 FollowPath Action Server 不可用");
     return;
   }
 
-    if (!admitUnified(false))
+    std::string admission_reason;
+    if (!admitUnified(false, &admission_reason))
     {
       goal->abort(std::make_shared<NavigationService::Result>());
+      logFixedPathResult(goal, "ABORTED", "PREPARED_ADMISSION_FAILED：" + admission_reason);
       return;
     }
     pending_fixed_ = goal;
     pending_path_ = std::move(*prepared_path);
     pending_since_ = std::chrono::steady_clock::now();
+    LOG_INFO("固定路径 Action 已排队：uuid={}，task_id={}，path_points={}，old_generation={}，old_task_id={}，server_timeout_s={:.3f}，等待旧任务终态、反馈停稳、速度静默与 TF", rclcpp_action::to_string(goal->get_goal_id()), goal->get_goal()->task_id, pending_path_.poses.size(), task_.generation, task_.task_id, server_timeout_);
+    if (task_.type == TaskType::NONE && !unifiedStopped())
+    {
+      LOG_INFO("固定路径等待启动确认：uuid={}，task_id={}，reason=WAIT_STOP_CONFIRMATION，等待收尾后的新鲜停稳反馈与导航静默窗口，尚未下发 FollowPath", rclcpp_action::to_string(goal->get_goal_id()), goal->get_goal()->task_id);
+      logFixedPathContext("PENDING_STOP_CONFIRMATION", "固定路径已接收，收尾后的新反馈／导航静默窗口尚未满足，保持排队");
+    }
     cancelTask("被新的固定路径 Action 抢占");
 }
 
@@ -250,6 +332,7 @@ void RegulatedNavigator::startFixedPath(
   active_navigation_service_goal_ = goal;
   task_ = NavigationTask();
   task_.generation = ++task_generation_;
+  fixed_feedback_log_since_ = std::chrono::steady_clock::time_point();
   task_.type = TaskType::NAVIGATION_SERVICE;
   task_.task_id = goal->get_goal()->task_id;
   task_.goal = path.poses.back();

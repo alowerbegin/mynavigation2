@@ -39,10 +39,17 @@ void RegulatedNavigator::sendFollowPath(const nav_msgs::msg::Path & path)
   auto options = rclcpp_action::Client<FollowPath>::SendGoalOptions();
   const auto client = followClient();
   const std::weak_ptr<rclcpp_action::Client<FollowPath>> weak_client = client;
+  const bool fixed_action = task_.type == TaskType::NAVIGATION_SERVICE;
+  const std::string fixed_uuid = fixed_action && active_navigation_service_goal_ ? rclcpp_action::to_string(active_navigation_service_goal_->get_goal_id()) : "";
+  const std::string fixed_task_id = fixed_action ? task_.task_id : "";
   auto * outstanding = task_.type == TaskType::NAVIGATION_SERVICE ? &fixed_path_outstanding_follows_ :
     task_.type == TaskType::TO_POSE ? &frozen_outstanding_follows_ : nullptr;
-  options.goal_response_callback = [this, generation, sequence, weak_client, outstanding](auto handle)
+  options.goal_response_callback = [this, generation, sequence, weak_client, outstanding, fixed_action, fixed_uuid, fixed_task_id](auto handle)
   {
+    if (fixed_action)
+    {
+      LOG_INFO("固定路径下游 Goal 响应：uuid={}，task_id={}，generation={}，follow_sequence={}，accepted={}，current_callback={}", fixed_uuid, fixed_task_id, generation, sequence, static_cast<bool>(handle), isCurrentFollow(generation, sequence));
+    }
     if (outstanding)
     {
       if (!handle)
@@ -100,15 +107,26 @@ void RegulatedNavigator::sendFollowPath(const nav_msgs::msg::Path & path)
         feedback->cur_seg_id = "";
         feedback->progress = task_.progress;
         active_navigation_service_goal_->publish_feedback(feedback);
+        const auto time = std::chrono::steady_clock::now();
+        if (time - fixed_feedback_log_since_ >= std::chrono::seconds(1))
+        {
+          fixed_feedback_log_since_ = time;
+          LOG_INFO("固定路径执行进度：uuid={}，task_id={}，generation={}，follow_sequence={}，progress={:.6f}，remaining_m={:.6f}，controller_feedback_speed_mps={:.6f}，recoveries={}，state={}", rclcpp_action::to_string(active_navigation_service_goal_->get_goal_id()), task_.task_id, generation, sequence, task_.progress, task_.distance_remaining, controller_feedback->speed, task_.recovery_count, static_cast<int>(task_.state));
+        }
       }
     }
   };
   // 下游结果只影响匹配当前 generation／sequence 的任务；迟到结果不能结束新任务。
-  options.result_callback = [this, generation, sequence, outstanding](const auto & result)
+  options.result_callback = [this, generation, sequence, outstanding, fixed_action, fixed_uuid, fixed_task_id](const auto & result)
   {
     if (outstanding)
     {
       --*outstanding;
+    }
+    const char * status = result.code == rclcpp_action::ResultCode::SUCCEEDED ? "SUCCEEDED" : result.code == rclcpp_action::ResultCode::ABORTED ? "ABORTED" : result.code == rclcpp_action::ResultCode::CANCELED ? "CANCELED" : "UNKNOWN";
+    if (fixed_action)
+    {
+      LOG_INFO("固定路径下游终态：uuid={}，task_id={}，generation={}，follow_sequence={}，status={}，result_code={}，current_callback={}，current_generation={}，current_follow_sequence={}；当前 FollowPath Result 仅含 Empty，无错误码／错误文本，需关联 controller_server 日志", fixed_uuid, fixed_task_id, generation, sequence, status, static_cast<int>(result.code), isCurrentFollow(generation, sequence), task_.generation, follow_sequence_);
     }
     if (!isCurrentFollow(generation, sequence))
     {
@@ -128,7 +146,7 @@ void RegulatedNavigator::sendFollowPath(const nav_msgs::msg::Path & path)
     }
     else if (task_.state != NavigationState::CANCELING)
     {
-      startRecovery("控制器执行路径失败");
+      startRecovery(fixed_action ? "下游 FollowPath 返回 " + std::string(status) + "，result_code=" + std::to_string(static_cast<int>(result.code)) + "；Result 无错误详情，需关联 controller_server 日志" : "控制器执行路径失败");
     }
   };
   if (outstanding)
@@ -145,7 +163,7 @@ void RegulatedNavigator::sendFollowPath(const nav_msgs::msg::Path & path)
     {
       --*outstanding;
     }
-    failTask(error.what());
+    failTask(fixed_action ? "发送固定路径 FollowPath 异常，uuid=" + fixed_uuid + "，task_id=" + fixed_task_id + "，detail=" + error.what() : error.what());
   }
 }
 

@@ -87,24 +87,47 @@ bool RegulatedNavigator::executionReady(const bool lattice) const
       });
 }
 
-// 在接收 Goal 前检查生命周期、交接状态、底盘许可与定位，空闲启动还要求旧请求收口和实测停稳。
-bool RegulatedNavigator::admitUnified(const bool lattice)
+// 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段；Lattice 准入保持。
+bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
 {
-  if (!active_ || pending_fixed_ || pending_pose_ || task_.state == NavigationState::CANCELING ||
-    !executionReady(lattice) || !chassis_control_subscriber_->canStartNavigation())
+  const auto deny = [reason](const char * message)
   {
+    if (reason)
+    {
+      *reason = message;
+    }
     return false;
+  };
+  if (!active_)
+  {
+    return deny("NODE_INACTIVE：导航器未激活");
   }
-  if (task_.type == TaskType::NONE && (!unifiedDrained() || !unifiedStopped()))
+  if (pending_fixed_ || pending_pose_ || task_.state == NavigationState::CANCELING)
   {
-    return false;
+    return deny("HANDOVER_PENDING：已有排队 Goal 或旧任务正在取消交接");
+  }
+  if (!executionReady(lattice))
+  {
+    return deny("EXECUTION_NOT_READY：FollowPath 不可用，或执行节点未 Active／生命周期响应超过 1 s");
+  }
+  if (!chassis_control_subscriber_->canStartNavigation())
+  {
+    return deny("CHASSIS_NOT_READY：底盘控制权、唯一出口或新鲜停稳反馈不满足");
+  }
+  if (task_.type == TaskType::NONE && (!unifiedDrained() || (lattice && !unifiedStopped())))
+  {
+    return deny("NOT_DRAINED_OR_STOPPED：旧子任务未收口，或交接后反馈／导航零速静默窗口不满足");
   }
   geometry_msgs::msg::PoseStamped pose;
-  return lookupCurrentPose(pose);
+  if (!lookupCurrentPose(pose))
+  {
+    return deny("TF_UNAVAILABLE：当前地图到车体位姿查询或定位时效检查失败");
+  }
+  return true;
 }
 
 // 只处理尚未启动的 Goal，已请求取消的句柄返回 CANCELED；内部撤销返回 ABORTED，固定路径句柄收口后清空待执行路径。
-void RegulatedNavigator::finishPending(const bool client_cancel)
+void RegulatedNavigator::finishPending(const bool client_cancel, const std::string & reason)
 {
   const auto finish = [client_cancel](auto & handle, const auto & result)
   {
@@ -129,7 +152,14 @@ void RegulatedNavigator::finishPending(const bool client_cancel)
   }
   if (pending_fixed_)
   {
+    const auto fixed = pending_fixed_;
+    const bool canceled = fixed->is_canceling();
+    const double queued_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - pending_since_).count();
     finish(pending_fixed_, std::make_shared<NavigationService::Result>());
+    if (canceled || !client_cancel)
+    {
+      logFixedPathResult(fixed, canceled ? "CANCELED" : "ABORTED", (canceled ? std::string("客户端取消尚未执行的固定路径 Goal") : reason) + "，queue_wait_s=" + std::to_string(queued_seconds));
+    }
     if (!pending_fixed_)
     {
       pending_path_ = nav_msgs::msg::Path();
@@ -155,7 +185,11 @@ bool RegulatedNavigator::monitorUnified()
     if (timed_out && !stopped)
     {
       LOG_ERROR("导航交接超时，保持停车，等待终态与新鲜停稳反馈");
-      finishPending(false);
+      if (active_navigation_service_goal_ || pending_fixed_)
+      {
+        logFixedPathContext("CANCEL_WAIT_TIMEOUT", "旧任务交接超时；以下快照只报告已观测状态，不代表机械停稳");
+      }
+      finishPending(false, "旧任务取消交接超时");
     }
     finishCancellation();
   }
@@ -172,10 +206,21 @@ bool RegulatedNavigator::monitorUnified()
   {
     return true;
   }
+  // 固定路径等待静默时也及时检查执行通道，不能因静默条件未满足而延迟报告通道失效。
+  if (pending_fixed_ && !executionReady(false))
+  {
+    logFixedPathContext("PENDING_EXECUTION_NOT_READY", "固定路径排队期间目标执行通道已失效");
+    finishPending(false, "固定路径排队期间目标执行通道未就绪");
+    return true;
+  }
   if (std::chrono::duration<double>(time - pending_since_).count() > server_timeout_)
   {
     LOG_ERROR("等待启动待执行任务超时");
-    finishPending(false);
+    if (pending_fixed_)
+    {
+      logFixedPathContext("PENDING_TIMEOUT", "等待排队任务启动超过 server_timeout=" + std::to_string(server_timeout_) + "s");
+    }
+    finishPending(false, "等待排队任务启动超时，旧任务终态／停稳／底盘准入／TF 条件未完成");
     return true;
   }
   geometry_msgs::msg::PoseStamped pose;
@@ -184,9 +229,9 @@ bool RegulatedNavigator::monitorUnified()
   {
     return true;
   }
-  if (!executionReady(pending_pose_ != nullptr))
+  if (pending_pose_ && !executionReady(true))
   {
-    finishPending(false);
+    finishPending(false, "交接完成后目标执行通道未就绪");
     return true;
   }
   if (pending_pose_)
@@ -196,6 +241,7 @@ bool RegulatedNavigator::monitorUnified()
   }
   else
   {
+    LOG_INFO("固定路径排队条件满足，开始执行：uuid={}，task_id={}，queue_wait_s={:.3f}；旧子任务收口、新鲜停稳反馈、导航静默、控制权、执行通道与 TF 检查通过", rclcpp_action::to_string(pending_fixed_->get_goal_id()), pending_fixed_->get_goal()->task_id, std::chrono::duration<double>(time - pending_since_).count());
     auto goal = std::exchange(pending_fixed_, nullptr);
     startFixedPath(goal, std::exchange(pending_path_, nav_msgs::msg::Path()));
   }

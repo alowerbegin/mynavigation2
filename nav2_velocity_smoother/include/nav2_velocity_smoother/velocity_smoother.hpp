@@ -170,6 +170,8 @@ protected:
   double target_minvx_;
   bool limitv2target{false};
   bool collision_state_enabled_ = false;
+  // 0 保留原门控；固定路径入口注入正常旋转上限，纯旋转改按各状态的绝对角速度目标限幅。
+  double collision_rotation_max_velocity_ = 0.0;
   nav2_util::CollisionState collision_state_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr collision_state_sub_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr collision_params_handler_;

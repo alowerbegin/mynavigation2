@@ -294,6 +294,16 @@ ros2 topic pub --once --qos-reliability reliable --qos-durability volatile \
 
 `ros2 topic pub` 默认只有 1 Hz，而导航器底盘支路默认 `chassis_command_timeout=0.15` s，持续运动应显式使用上面的 50 Hz。超时会触发接收端停车处理；`Ctrl+C` 只结束发布进程，不会自动补发零速。固定路径交还导航前须结束全部遥控发布者，再等遥控超时减速与实测停稳后下发新路径；单帧或持续零速也会触发接管，不能仅把它当成无副作用的诊断开关。示例 Header 仅设置 `frame_id`，时间戳使用消息默认零值；当前两个消费者按本地接收时间计算命令超时。底盘实际执行与停稳通过运动反馈核对。
 
+### 遥控正常停止的连续性与限幅
+
+遥控已持有控制权时，`STOPPING` 期间收到续发或零速请求，会更新当前目标并回到 REMOTE，保留已有规划速度与加速度；不重新进入 HANDOVER，也不重复硬置零。首次从导航转遥控仍等待旧任务终态及实测停稳，反馈失效和出口发布者冲突仍按原保护分支输出零速。150 ms 指令超时和 200 ms 反馈超时保持。
+
+遥控 S 曲线保留每条消息的加速度请求，降低目标速度时连续减速，降低加速度上限时按 jerk 回收已有加速度。已有加速度不会瞬间跳到新上限，因此切换后的短暂过渡值可能仍高于新请求；实际硬速度上限仍由遥控出口约束。离散尾段在速度误差和加速度都足够小时收尾，避免直接截速导致停车尾段 jerk 超限。为保证松键时能连续回收加速度，正常加速也遵守线／角对应加速 jerk 与减速 jerk 中较小的一项。
+
+当前遥控线轴正常停车参数为 `chassis_linear_decel_max=0.6` m/s²、`chassis_linear_decel_jerk_max=1.0` m/s³。正常停车距离和载荷响应需按当前配置核对；先前 0.3 m/s² 档的合成闭环结果不代表当前 0.6 m/s² 档已完成实车舒适性验收。建议先在 0.3 m/s 下核对实车停车距离与载荷响应，再验收更高速度。
+
+上位机按住期间应稳定续发目标，松开时发合法 op 的零线速／零角速请求后停止续发；接收端超时停车作为断流处理。三路验收同步记录 `/downstream/chassis_control`、`/control_to_uart`、`/motion_state`，同时区分正常停车与反馈失效／出口冲突的保护置零。`ControlRes` 没有 Header，接收时间曲线含传输／调度抖动，不能直接把短间隔差分峰值当作机械 jerk；内部规划周期约束与实测反馈应分别报告。
+
 ## 键盘后台遥控
 
 键盘与上面的命令行 Topic 遥控共用同一个入口。键盘只发送目标指令，最终控车话题由导航器发布：
@@ -371,9 +381,9 @@ Launch 自动把当前 Shell 的终端设备传给节点，不要把键盘输入
 |---|---|---|
 | 默认加速度 | `chassis_default_linear_accel_max`／1.5 m/s² | `chassis_default_angular_accel_max`／1.0 rad/s² |
 | 加速度硬上限 | `chassis_linear_accel_max`／2.0 m/s² | `chassis_angular_accel_max`／1.5 rad/s² |
-| 减速度上限 | `chassis_linear_decel_max`／2.0 m/s² | `chassis_angular_decel_max`／1.5 rad/s² |
+| 减速度上限 | `chassis_linear_decel_max`／0.6 m/s² | `chassis_angular_decel_max`／1.5 rad/s² |
 | 加速 jerk | `chassis_linear_accel_jerk_max`／3.0 m/s³ | `chassis_angular_accel_jerk_max`／3.0 rad/s³ |
-| 减速 jerk | `chassis_linear_decel_jerk_max`／3.0 m/s³ | `chassis_angular_decel_jerk_max`／3.0 rad/s³ |
+| 减速 jerk | `chassis_linear_decel_jerk_max`／1.0 m/s³ | `chassis_angular_decel_jerk_max`／3.0 rad/s³ |
 
 下游遥控速度硬上限由 `chassis_linear_speed_max=0.8 m/s`、`chassis_angular_speed_max=0.8 rad/s` 再次约束；当前键盘有效目标仍为 0.3。修改键盘配置后重新安装键盘包并重启键盘；修改导航器配置后重新安装规控包并重启规控入口。这里的参数按启动配置生效，不承诺运行期动态更新。
 
@@ -435,6 +445,65 @@ ros2 action send_goal --feedback /navigation_service byd_custom_msgs/action/Navi
 ```
 
 `segment_type=1` 表示直线，路径点的车头航向由路径切线与运动方向生成。收到 `SUCCEEDED` 且结果 `finish=true` 后，再通过运动反馈核对停稳。消息字段见 [NavigationService.action](byd_custom_msgs/action/NavigationService.action) 和 [NaviSegment.msg](byd_custom_msgs/msg/NaviSegment.msg) 。
+
+## 固定路径 Action 日志与终态诊断
+
+启动 `regulated_modules.launch.py` 后，固定路径 Action 的接收、分段参数、准入结论、路径准备、排队交接、FollowPath 响应和最终结果均以 INFO 或更高级别打印到启动终端及 `regulated_navigator.log`。逐个插值点仍为 DEBUG，执行进度最多每秒打印一次，避免逐控制周期刷屏。
+
+以 `uuid` 关联一次外层 Action，以 `task_id` 关联业务任务；业务可以重复使用同一 task_id，因此不能只凭 task_id 判断是否同一次请求。进入执行后再分配 `generation`，每次下发 FollowPath 带 `follow_sequence`。排队或准备阶段结束的请求会打印 `started=false`、`execution_generation=0`，同时保留当时的 `current_generation`，避免误归到旧任务。
+
+接收时打印所有 `navi_segment` 字段，包括段 ID、名称、类型、方向、速度、起终点和两个控制点。`max_load_speed` 与 `dwell_time` 仅记录请求值，当前固定路径链不按它们执行载重限速或停留调度。
+
+典型日志前缀与用途：
+
+| 前缀 | 含义 |
+|---|---|
+| 收到固定路径 Action | 请求刚进入 Goal 回调，尚未保证接受 |
+| 固定路径 Action 拒绝 | `decision=REJECT` 和原因；未接受的 Goal 没有 finish 结果 |
+| 固定路径 Action 准入通过 | 接受请求，后续仍可能在准备或交接阶段中止 |
+| 固定路径 Action 已排队 | 等待旧任务终态、反馈停稳、导航输出静默与 TF |
+| 固定路径等待启动确认 | `WAIT_STOP_CONFIRMATION`，已接收但收尾后的新反馈／静默窗口尚未满足，尚未下发 FollowPath |
+| 固定路径排队条件满足，开始执行 | 启动前完整检查通过，打印本次 `queue_wait_s`，随后下发 FollowPath |
+| 固定路径下游 Goal 响应 | 下游是否接受，以及该回调是否仍属于当前任务 |
+| 固定路径下游终态 | 下游 SUCCEEDED／ABORTED／CANCELED／UNKNOWN 及数值结果码 |
+| 固定路径执行进度 | 进度、剩余距离、控制器反馈速度及恢复次数 |
+| 固定路径 Action 请求终止 | 取消／抢占／保护接管的触发原因，尚未保证收口或停稳 |
+| 固定路径 Action 终态 | 上层 status、finish、身份、耗时及终止原因 |
+
+`finish=false` 会明确区分 `CANCELED`（客户端取消）和 `ABORTED`（准备失败、内部中止、抢占、超时或执行失败）。准备阶段的几何失败直接携带段号与原因，例如 `COINCIDENT_ENDPOINTS`、`NONFINITE_COORDINATES`、`DISCONNECTED_SEGMENTS` 和 `UNSUPPORTED_SEGMENT_TYPE`；准入失败包括 `NODE_INACTIVE`、`CHASSIS_NOT_READY`、`EXECUTION_NOT_READY`、`HANDOVER_PENDING`、`NOT_DRAINED_OR_STOPPED` 和 `TF_UNAVAILABLE`。
+
+原因附近的诊断快照包括底盘控制权、统一出口发布者数量、反馈接收年龄及线角速度、导航输出静默状态、各执行节点的生命周期响应年龄，以及地图到车体的 TF 和定位误差。`snapshot_busy=true` 表示底盘控制锁正被使用，本次日志不等待该锁，也不能据此认定为准入失败；其他快照并非严格同步采样。内部任务状态数值依次为 IDLE=0、PLANNING=1、SMOOTHING=2、CONTROLLING=3、REPLANNING=4、CLEARING_COSTMAP=5、LOCALIZATION_LOST=6、CANCELING=7、SUCCEEDED=8、FAILED=9。
+
+当前 `nav2_msgs/action/FollowPath` 的 Result 仅包含 `std_msgs/Empty`，没有错误码或错误文本。日志会说明此限制，并记录 ROS Action 结果码；底层控制器为什么中止仍需按时间、代次及 FollowPath 轮次关联 `controller_server.log`，不能从空 Result 编造原因。日志中的定位误差、成功状态和零速请求不代替独立实车精度与机械停稳验收。Action 消息定义、准入阈值、运动控制和恢复策略保持不变。
+
+### 固定路径避障状态下的纯旋转
+
+正常旋转上限由 `controller_server.FixedPathController.rotate_to_heading_angular_vel` 设置，当前为 `0.5` rad/s，约 `28.65°/s`。统一入口将同一数值仅注入固定路径平滑器的 `collision_rotation_max_velocity`，无需在两处分别维护；该平滑器参数默认 `0`，表示沿用原旋转门控，Lattice 通道不注入。
+
+曲线跟踪单独使用 `FixedPathController.tracking_angular_vel_limit=0.4` rad/s，保持本项目原跟踪角速度与曲率限速包络。其他通道或旧参数文件未设置此项时，默认沿用其原有 `rotate_to_heading_angular_vel`，保留原跟踪行为。
+
+启用 collision 状态后，固定路径纯旋转（控制器线速度 x／y 均为零）按正常旋转上限的状态比例限制角速度目标：
+
+| 状态 | 纯旋转目标上限，rad/s | 约合 °/s |
+|---|---:|---:|
+| 4，正常 | 0.500 | 28.65 |
+| 3，一级减速 | 0.325 | 18.62 |
+| 2，二级减速 | 0.175 | 10.03 |
+| 0／1，停车 | 0 | 0 |
+
+纯旋转使用 `clamp(控制器角速度, -本状态角速度上限, +本状态角速度上限)`，不再把每周期基于实测速度的小幅加速请求反复乘小。保留控制器的末端比例减速和角加速度约束，目标之后继续经过原 S 曲线；状态降低时不会瞬间截断已有输出，因此短时输出可能高于新目标上限。
+
+有平移的直线／曲线速度仍走原任务线速度限幅及同步缩放，保持原曲率关系。任务速度基准清零、停车状态、非法状态及状态超时继续沿原零目标制动；碰撞检测区域与状态生成逻辑保持。新参数必须为有限非负数，配置后需经过生命周期清理／重新配置才能变更，避免运动中修改角速度可行域。实际旋转速度还受硬角速度上限、航向误差、反馈与制动约束；上述候选上限需结合车体旋转扫掠范围在实车验收。
+
+### 连续发送固定路径 Action
+
+前一个固定路径 Action 返回 `finish=true` 后，可以立即发送下一个合法固定路径 Goal。接收阶段仍检查节点激活、执行通道、旧子任务收口、底盘控制权、唯一出口、新鲜停稳反馈、TF 及分段参数；仅收尾之后的新反馈和导航静默窗口尚未满足时，允许接收并进入现有单个待执行槽。
+
+接收与路径准备两处采用相同规则，避免已接受的 Goal 因同一静默窗口在准备阶段被中止。已接收表示任务进入准备／排队流程，尚不保证已经下发 FollowPath；排队中几何生成失败、客户端取消、遥控或底盘保护接管、节点停用及执行通道失效，会明确返回对应终态与原因。
+
+实际启动继续要求旧请求计数归零、收尾后的新鲜停稳反馈、至少 200 ms 的导航零速静默、底盘许可、执行通道和 TF 全部通过。等待异步进行，不阻塞控制回调；监控周期为 200 ms，因此满足静默条件后可能还需等到下一监控周期。此衔接保留段间停车确认，不等同于跨 Action 不停车拼接。
+
+已有待执行 Goal 时，新请求仍按原有规则拒绝，不覆盖待执行槽。等待超过现有 `server_timeout`（默认 5 s）返回 `ABORTED、finish=false`，并输出诊断快照；Lattice 的接收准入、遥控曲线及各模式速度／加减速／jerk 参数保持。
 
 ## 半自主 Lattice Action 示例
 

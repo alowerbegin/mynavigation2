@@ -123,6 +123,13 @@ void FixedPathController::configure(const rclcpp_lifecycle::LifecycleNode::WeakP
   node->get_parameter(plugin_name_ + ".direct_tracking_max_yaw_error", direct_tracking_max_yaw_error_);
   node->get_parameter(plugin_name_ + ".initial_yaw_tolerance", initial_yaw_tolerance_);
   node->get_parameter(plugin_name_ + ".rotate_to_heading_angular_vel", rotate_to_heading_angular_vel_);
+  // 未显式配置时沿用旧旋转上限，保持其他控制通道和既有参数文件的跟踪行为。
+  nav2_util::declare_parameter_if_not_declared(node, plugin_name_ + ".tracking_angular_vel_limit", rclcpp::ParameterValue(rotate_to_heading_angular_vel_));
+  node->get_parameter(plugin_name_ + ".tracking_angular_vel_limit", tracking_angular_vel_limit_);
+  if (!std::isfinite(tracking_angular_vel_limit_) || tracking_angular_vel_limit_ <= 0.0)
+  {
+    throw nav2_core::PlannerException("tracking_angular_vel_limit must be finite and positive");
+  }
   node->get_parameter(plugin_name_ + ".max_angular_accel", max_angular_accel_);
   node->get_parameter(plugin_name_ + ".rotate_to_heading_kp", rotate_to_heading_kp_);
   node->get_parameter(plugin_name_ + ".min_approach_linear_velocity", min_approach_linear_velocity_);
@@ -571,7 +578,7 @@ geometry_msgs::msg::TwistStamped FixedPathController::computeVelocityCommands(co
   // 弯道曲率非零时再受最大角速度约束，直线段保持原线速度上限。
   if (std::abs(curvature) > 1e-6)
   {
-    linear_magnitude = std::min(linear_magnitude, rotate_to_heading_angular_vel_ / std::abs(curvature));
+    linear_magnitude = std::min(linear_magnitude, tracking_angular_vel_limit_ / std::abs(curvature));
     linear_magnitude = std::min(linear_magnitude, std::sqrt(0.1 / std::abs(curvature)));
   }
   // 【固定减速度制动裕量】动态开启时按 abs(v)÷transition 从 low 插值到 high，达到过渡速度后固定 high。
@@ -667,7 +674,7 @@ geometry_msgs::msg::TwistStamped FixedPathController::computeVelocityCommands(co
   // 路径方向决定纵向命令正负；曲率再映射为受上限约束的角速度。
   // 最终加上方向符号：前进为正，倒车为负；ω=v×κ，随后角速度再限幅。
   command.twist.linear.x = static_cast<double>(direction_sign_) * linear_magnitude;
-  command.twist.angular.z = std::clamp(command.twist.linear.x * curvature, -rotate_to_heading_angular_vel_, rotate_to_heading_angular_vel_);
+  command.twist.angular.z = std::clamp(command.twist.linear.x * curvature, -tracking_angular_vel_limit_, tracking_angular_vel_limit_);
   return command;
 }
 

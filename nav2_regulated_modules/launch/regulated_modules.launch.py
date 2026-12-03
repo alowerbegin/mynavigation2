@@ -129,6 +129,7 @@ class NavigationRewrittenYaml(RewrittenYaml):
                           goal_checker_plugins=['autonomous_fixed_goal_checker', 'autonomous_fixed_cusp_checker'])
         tracker = dict(controller['FixedPathController'])
         tracker.pop('plugin', None)
+        tracker.pop('tracking_angular_vel_limit', None)
         tracker.update(desired_linear_vel=speed, rotate_to_heading_angular_vel=0.4,
                        max_angular_accel=0.8, terminal_convergence_enabled=True,
                        goal_final_approach_velocity=0.01,
@@ -298,6 +299,12 @@ def launch_unified(context, rewrites, rviz):
     fixed_controller['goal_checker_plugins'] = [
         fixed['regulated_navigator']['ros__parameters'].get(
             'fixed_path_goal_checker_id', 'fixed_path_goal_checker')]
+    # 仅固定路径纯旋转使用独立角速度上限，与控制器正常旋转参数保持同一真源。
+    rotation_limit = float(fixed_controller[fixed_controller['controller_plugins'][0]].get(
+        'rotate_to_heading_angular_vel', 0.4))
+    if not math.isfinite(rotation_limit) or rotation_limit <= 0.0:
+        raise ValueError('fixed_path rotate_to_heading_angular_vel must be finite and positive')
+    fixed['velocity_smoother']['ros__parameters']['collision_rotation_max_velocity'] = rotation_limit
     if adaptive:
         fixed['velocity_smoother']['ros__parameters'].update(
             max_decel=[-1.0, 0.0, -3.2], immediate_stop_on_zero_command=True)

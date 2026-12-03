@@ -50,6 +50,11 @@ void RegulatedNavigator::cancelTask(const std::string & reason)
   {
     if (task_.state != NavigationState::CANCELING)
     {
+      if (active_navigation_service_goal_)
+      {
+        LOG_WARN("固定路径 Action 请求终止：uuid={}，task_id={}，generation={}，reason={}，原状态={}，后续等待旧 FollowPath 收口及反馈停稳", rclcpp_action::to_string(active_navigation_service_goal_->get_goal_id()), task_.task_id, task_.generation, reason, static_cast<int>(task_.state));
+        logFixedPathContext("CANCEL_REQUEST", reason);
+      }
       task_.state = NavigationState::CANCELING;
       cancellation_reason_ = reason;
       stopping_since_ = std::chrono::steady_clock::now();
@@ -87,7 +92,8 @@ void RegulatedNavigator::finishCancellation()
   {
     auto navigation_service_result = std::make_shared<NavigationService::Result>();
     navigation_service_result->finish = false;
-    if (active_navigation_service_goal_->is_canceling())
+    const bool canceled = active_navigation_service_goal_->is_canceling();
+    if (canceled)
     {
       active_navigation_service_goal_->canceled(navigation_service_result);
     }
@@ -95,6 +101,7 @@ void RegulatedNavigator::finishCancellation()
     {
       active_navigation_service_goal_->abort(navigation_service_result);
     }
+    logFixedPathResult(active_navigation_service_goal_, canceled ? "CANCELED" : "ABORTED", cancellation_reason_);
     active_navigation_service_goal_.reset();
   }
   LOG_WARN("导航任务已取消并完成收口，generation={}，reason={}", generation, cancellation_reason_);
@@ -131,6 +138,7 @@ void RegulatedNavigator::succeedTask()
     auto navigation_service_result = std::make_shared<NavigationService::Result>();
     navigation_service_result->finish = true;
     active_navigation_service_goal_->succeed(navigation_service_result);
+    logFixedPathResult(active_navigation_service_goal_, "SUCCEEDED", "下游 FollowPath 返回 SUCCEEDED，向上层返回 finish=true；位置误差见定位快照，不等同独立实车精度验收");
     active_navigation_service_goal_.reset();
   }
     LOG_INFO("导航任务执行成功，generation={}，耗时={:.3f}s，恢复次数={}", generation, elapsed, task_.recovery_count);
@@ -161,6 +169,7 @@ void RegulatedNavigator::failTask(const std::string & reason)
     auto navigation_service_result = std::make_shared<NavigationService::Result>();
     navigation_service_result->finish = false;
     active_navigation_service_goal_->abort(navigation_service_result);
+    logFixedPathResult(active_navigation_service_goal_, "ABORTED", reason);
     active_navigation_service_goal_.reset();
   }
   LOG_ERROR("导航任务失败，generation={}，恢复次数={}，reason={}", generation, task_.recovery_count, reason);

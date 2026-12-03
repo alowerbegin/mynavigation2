@@ -36,6 +36,11 @@ void RegulatedNavigator::startRecovery(const std::string & reason)
   }
   task_.state = NavigationState::CLEARING_COSTMAP;
   ++task_.recovery_count;
+  if (active_navigation_service_goal_)
+  {
+    LOG_WARN("固定路径 Action 恢复：uuid={}，task_id={}，generation={}，round={}/{}，reason={}", rclcpp_action::to_string(active_navigation_service_goal_->get_goal_id()), task_.task_id, task_.generation, task_.recovery_count, max_recovery_rounds_, reason);
+    logFixedPathContext("RECOVERY", reason);
+  }
   LOG_WARN("进入导航恢复，generation={}，round={}/{}，reason={}", task_.generation, task_.recovery_count, max_recovery_rounds_, reason);
   cancelSubGoals(true);
   stopRobot();

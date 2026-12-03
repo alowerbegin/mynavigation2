@@ -128,7 +128,13 @@ nav2_util::CallbackReturn VelocitySmoother::on_configure(const rclcpp_lifecycle:
   declare_parameter_if_not_declared(node, "collision_state_enabled", rclcpp::ParameterValue(false));
   declare_parameter_if_not_declared(node, "collision_state_topic", rclcpp::ParameterValue(std::string("/collision_state")));
   declare_parameter_if_not_declared(node, "collision_state_timeout", rclcpp::ParameterValue(0.5));
+  declare_parameter_if_not_declared(node, "collision_rotation_max_velocity", rclcpp::ParameterValue(0.0));
   get_parameter("collision_state_enabled", collision_state_enabled_);
+  get_parameter("collision_rotation_max_velocity", collision_rotation_max_velocity_);
+  if (!std::isfinite(collision_rotation_max_velocity_) || collision_rotation_max_velocity_ < 0.0)
+  {
+    throw std::runtime_error("collision_rotation_max_velocity must be finite and nonnegative; zero keeps legacy rotation gating");
+  }
   const auto collision_topic = get_parameter("collision_state_topic").as_string();
   collision_state_.configure(get_parameter("collision_state_timeout").as_double());
   if (collision_state_enabled_ && (!jerk_limited_smoothing_ || collision_topic.empty()))
@@ -144,7 +150,7 @@ nav2_util::CallbackReturn VelocitySmoother::on_configure(const rclcpp_lifecycle:
     result.successful = true;
     for (const auto & parameter : parameters)
     {
-      if (nav2_util::isCollisionStateParameter(parameter.get_name()))
+      if (nav2_util::isCollisionStateParameter(parameter.get_name()) || parameter.get_name() == "collision_rotation_max_velocity")
       {
         result.successful = false;
         result.reason = "collision state settings require lifecycle cleanup/configure";
@@ -421,9 +427,18 @@ void VelocitySmoother::smootherTimer() {
     if (collision_state_enabled_)
     {
       requested = nav2_util::collisionVelocityTarget(raw_requested, collision_task_speed_, collision, min_velocities_, max_velocities_);
+      // 固定路径纯旋转：限制绝对角速度目标，避免把基于实测速度的逐周期加速请求反复乘小。
+      // 停车／失效状态及任务速度清零仍沿原门控；带平移的曲线指令保持原比例，保留曲率。
+      const bool pure_rotation = std::abs(raw_requested[0]) <= 1e-9 && std::abs(raw_requested[1]) <= 1e-9;
+      if (collision_rotation_max_velocity_ > 0.0 && pure_rotation && std::isfinite(collision_task_speed_) && collision_task_speed_ > 0.0 && !collision.stopped())
+      {
+        const double angular_cap = collision_rotation_max_velocity_ * collision.ratio();
+        requested[2] = std::clamp(raw_requested[2], min_velocities_[2], max_velocities_[2]);
+        requested[2] = std::clamp(requested[2], -angular_cap, angular_cap);
+      }
       if (collision_last_state_ != collision.effective || collision_last_reason_ != collision.reason())
       {
-        LOG_INFO("collision 门控：raw={}，effective={}，reason={}，age={:.3f}s，task={:.3f}m/s，cap={:.3f}m/s", collision.raw, collision.effective, collision.reason(), collision.age, collision_task_speed_, collision_task_speed_ * collision.ratio());
+        LOG_INFO("collision 门控：raw={}，effective={}，reason={}，age={:.3f}s，task={:.3f}m/s，cap={:.3f}m/s，rotation_base={:.3f}rad/s，rotation_cap={:.3f}rad/s", collision.raw, collision.effective, collision.reason(), collision.age, collision_task_speed_, collision_task_speed_ * collision.ratio(), collision_rotation_max_velocity_, collision_rotation_max_velocity_ * collision.ratio());
         collision_last_state_ = collision.effective;
         collision_last_reason_ = collision.reason();
       }

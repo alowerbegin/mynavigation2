@@ -215,7 +215,7 @@ nav2_util::CallbackReturn RegulatedNavigator::on_configure(const rclcpp_lifecycl
   chassis_control_config.navigation_topic = get_parameter("chassis_navigation_topic").as_string();
   chassis_control_config.request_takeover = [this]()
   {
-    finishPending(false);
+    finishPending(false, "后台遥控或底盘保护请求接管，撤销排队固定路径");
     cancelTask("后台遥控／统一出口保护接管，旧路径不自动恢复");
   };
   chassis_control_config.navigation_active = [this]()
@@ -401,7 +401,7 @@ nav2_util::CallbackReturn RegulatedNavigator::on_deactivate(const rclcpp_lifecyc
   {
     chassis_control_subscriber_->deactivate();
   }
-  finishPending(false);
+  finishPending(false, "导航器生命周期停用，撤销排队固定路径");
   cancelTask("节点停用");
   collision_state_.reset();
   collision_progress_paused_ = false;
