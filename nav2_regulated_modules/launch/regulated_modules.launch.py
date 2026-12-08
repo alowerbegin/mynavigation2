@@ -294,26 +294,37 @@ def launch_unified(context, rewrites, rviz):
     fixed_controller['progress_checker']['movement_time_allowance'] = float(
         arg('fixed_path_progress_timeout'))
     navigator_parameters = fixed['regulated_navigator']['ros__parameters']
+    # 每类任务独立从 YAML 加载自己的插件标识，固定路径与充电互不引用对方参数。
     fixed_controller['controller_plugins'] = [
         navigator_parameters.get('fixed_path_controller_id', 'FixedPathController')]
     fixed_controller['goal_checker_plugins'] = [
-        fixed['regulated_navigator']['ros__parameters'].get(
-            'fixed_path_goal_checker_id', 'fixed_path_goal_checker')]
-    # 仅固定路径纯旋转使用独立角速度上限，与控制器正常旋转参数保持同一真源。
-    rotation_limit = float(fixed_controller[fixed_controller['controller_plugins'][0]].get(
-        'rotate_to_heading_angular_vel', 0.4))
-    if not math.isfinite(rotation_limit) or rotation_limit <= 0.0:
-        raise ValueError('fixed_path rotate_to_heading_angular_vel must be finite and positive')
-    fixed['velocity_smoother']['ros__parameters']['collision_rotation_max_velocity'] = rotation_limit
-    # 充电专用插件：charging_controller_id／charging_checker_id 非空即在 fixed 通道一并注册，
-    # 否则 Charging 下发的 FollowPath 会因控制器名不存在被 controller_server 拒绝；
+        navigator_parameters.get('fixed_path_goal_checker_id', 'fixed_path_goal_checker')]
+    # 充电专用插件：charging_controller_id／charging_checker_id 与代码声明默认值一致
+    # （缺失时同样注册同名插件）；启动时校验 controller_server 参数块存在，避免运行期
+    # Charging 下发的 FollowPath 才因控制器名不存在被 controller_server 拒绝。
     # 两者的参数块由共享 YAML 的 controller_server 同名键携带，无需在此展开。
-    charging_controller = navigator_parameters.get('charging_controller_id', '')
+    charging_controller = navigator_parameters.get('charging_controller_id', 'ChargingController')
+    charging_checker = navigator_parameters.get('charging_checker_id', 'charging_goal_checker')
     if charging_controller:
+        if charging_controller not in fixed_controller:
+            raise ValueError(
+                f"controller '{charging_controller}' parameter block missing from controller_server")
         fixed_controller['controller_plugins'].append(charging_controller)
-    charging_checker = navigator_parameters.get('charging_checker_id', '')
     if charging_checker:
+        if charging_checker not in fixed_controller:
+            raise ValueError(
+                f"goal checker '{charging_checker}' parameter block missing from controller_server")
         fixed_controller['goal_checker_plugins'].append(charging_checker)
+    # 纯旋转上限由各已注册控制器独立贡献（各自 YAML 块的 rotate_to_heading_angular_vel），
+    # 取最大值作为 smoother 全局上限：任一控制器的旋转请求不超过该值便不会被碰撞门截断，
+    # 固定路径与充电的旋转速度由此相互隔离、各自生效。
+    rotation_limit = 0.0
+    for controller_id in fixed_controller['controller_plugins']:
+        rotation_limit = max(rotation_limit, float(
+            fixed_controller.get(controller_id, {}).get('rotate_to_heading_angular_vel', 0.4)))
+    if not math.isfinite(rotation_limit) or rotation_limit <= 0.0:
+        raise ValueError('controller rotate_to_heading_angular_vel must be finite and positive')
+    fixed['velocity_smoother']['ros__parameters']['collision_rotation_max_velocity'] = rotation_limit
     if adaptive:
         fixed['velocity_smoother']['ros__parameters'].update(
             max_decel=[-1.0, 0.0, -3.2], immediate_stop_on_zero_command=True)
