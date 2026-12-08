@@ -87,7 +87,7 @@ bool RegulatedNavigator::executionReady(const bool lattice) const
       });
 }
 
-// 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段；Lattice 准入保持。
+// 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段。
 bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
 {
   const auto deny = [reason](const char * message)
@@ -114,9 +114,10 @@ bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
   {
     return deny("CHASSIS_NOT_READY：底盘控制权、唯一出口或新鲜停稳反馈不满足");
   }
-  if (task_.type == TaskType::NONE && (!unifiedDrained() || (lattice && !unifiedStopped())))
+  // 停稳与静默由 monitorUnified 在队列中等待，完成后才启动规划。
+  if (task_.type == TaskType::NONE && !unifiedDrained())
   {
-    return deny("NOT_DRAINED_OR_STOPPED：旧子任务未收口，或交接后反馈／导航零速静默窗口不满足");
+    return deny("NOT_DRAINED：旧子任务未收口");
   }
   geometry_msgs::msg::PoseStamped pose;
   if (!lookupCurrentPose(pose))

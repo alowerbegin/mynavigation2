@@ -17,9 +17,15 @@ namespace nav2_regulated_modules
 // 接收回调只做准入校验，规划在 Goal 排队并完成控制权交接后触发。
 rclcpp_action::GoalResponse RegulatedNavigator::handlePoseGoal(const rclcpp_action::GoalUUID &, const std::shared_ptr<const NavigateToPose::Goal> goal)
 {
-  if ((!admitUnified(true)) || !active_ || !navigation_utils::validPose(goal->pose) || !goal->behavior_tree.empty())
+  std::string reason;
+  if (!admitUnified(true, &reason))
   {
-    LOG_WARN("拒绝单点目标：节点未激活、位姿无效或请求了行为树 XML");
+    LOG_WARN("拒绝单点目标：{}", reason);
+    return rclcpp_action::GoalResponse::REJECT;
+  }
+  if (!navigation_utils::validPose(goal->pose) || !goal->behavior_tree.empty())
+  {
+    LOG_WARN("拒绝单点目标：位姿无效或请求了行为树 XML");
     return rclcpp_action::GoalResponse::REJECT;
   }
   return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
