@@ -192,10 +192,11 @@ private:
   // 路径 z 置 0，车头航向由行进方向生成；两端点重合或参数非法时不生成路径，
   // 这里不进行碰撞可行性验证，只承担几何采样，后续由充电执行流程消费。
   std::optional<nav_msgs::msg::Path> generateChargingPath(const geometry_msgs::msg::Point & start, const geometry_msgs::msg::Point & target) const;
-  // 无阻塞读取最新二维码快照，用二维码坐标只修正输入的 map 帧终点：转 QR 系把横纵轴中
-  // 较小分量置零再转回 map 帧写出；起点不做处理（仍在 map 帧）。快照锁内复核消息年龄
-  // （≤qr_max_age 秒），过期或定位不可用返回 false；不等待、不阻塞。
-  bool correctChargingTargetToMap(geometry_msgs::msg::Point & target);
+  // 三帧坐标系修正：设置map → 二维码 → 使用map。起点终点输入在设置map 帧，输出在使用map 帧。
+  // 先由起点 (x1s,y1s) 与航向 theta1z（由终点指向起点）定出二维码坐标系在设置map 中的位姿，
+  // 构造 设置map→二维码 变换并把目标点投到二维码系、置零较小分量（只留沿充电主轴偏差 s）；
+  // 再构造 二维码→使用map 变换：qrcode 报的是相对量——x,y 为自车相对二维码中心的偏移量、
+  bool correctChargingTargetToMap(geometry_msgs::msg::Point & start, geometry_msgs::msg::Point & target);
   // 检查有限坐标、非重合端点、相邻连接与段类型，再为直线／贝塞尔生成统一采样。
   // 路径位于 global_frame，输出 z=0；按整条方向编码车头姿态，不在这里进行全程碰撞可行性验证。
   std::optional<nav_msgs::msg::Path> prepareFixedPath(const std::vector<byd_custom_msgs::msg::NaviSegment> & segments, std::string * reason = nullptr);

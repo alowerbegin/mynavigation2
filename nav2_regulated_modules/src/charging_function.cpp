@@ -182,6 +182,9 @@ void RegulatedNavigator::handleChargingAccepted(const std::shared_ptr<ChargingHa
     active_charging_goal_ = goal;
     charging_phase_ = ChargingPhase::AWAIT_QR;
   }
+  // 任务真正启动的标记：goal 应答已成功送达客户端、状态机进入 AWAIT_QR。
+  // 与 handleChargingGoal 的"接受"日志区分——应答发送失败时 rclcpp_action 不会调用本回调。
+  LOG_INFO("Charging 已启动，进入等待二维码，task_id={}", goal->get_goal()->task_id);
   charging_qr_timeout_timer_ = create_wall_timer(
     std::chrono::milliseconds(static_cast<std::int64_t>(charging_qr_wait_timeout_ * 1000.0)),
     [this, goal]() { handleChargingQrTimeout(goal); });
@@ -268,7 +271,9 @@ void RegulatedNavigator::startChargingFollow(const std::shared_ptr<ChargingHandl
   const auto & request = *goal->get_goal();
   geometry_msgs::msg::Point start = request.start_point;
   geometry_msgs::msg::Point target = request.target_point;
-  if (!correctChargingTargetToMap(target))
+  // 三帧修正：起点终点输入在设置map 帧，经二维码桥接修正到使用map 帧，
+  // 起点修正到二维码实际位姿，终点修正到二维码主轴上的充电点。
+  if (!correctChargingTargetToMap(start, target))
   {
     finalizeChargingGoal(goal, false, "二维码观测修正终点失败");
     return;
@@ -580,13 +585,18 @@ std::optional<nav_msgs::msg::Path> RegulatedNavigator::generateChargingPath(cons
   return output;
 }
 
-// 无阻塞读取二维码快照并沿 map→QR→map 链路只修正 map 帧终点。
-// 起点不做处理，仍按 goal 的 start_point 原样使用；二维码位姿与终点都在 map 帧。
-// 变换锚定 map 原点（二维码位姿即 QR 系在 map 的摆放），不引入机器人位姿；
-// 快照锁内复核消息年龄（≤charging_qr_max_age_），过期或定位缺失返回 false，由调用方决定收口。
-bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & target)
+// 三帧坐标系修正：设置map → 二维码 → 使用map。
+// 服务下发的起点终点都属于设置map 帧。二维码坐标系在设置map 中的摆放由起点决定：
+// 原点取起点 (x1s,y1s)、航向取由终点指向起点的方位角 theta1z，据此构造 设置map→二维码
+// 变换，把目标点 (x1t,y1t) 投到二维码系下并把绝对值较小的分量置零，只保留沿充电主轴的
+// 偏差 s；再由扫码快照（二维码在使用map 帧中的位姿 qr_point）构造 二维码→使用map 变换，
+// 把二维码系下的起点 (0,0) 与目标 (0,0)±s 变换到使用map 帧，作为最终返回的起点终点。
+// 这一跳让「计划图里的二维码位姿」与「实际使用图中的扫码位姿」解耦：起点不再原样沿用
+// goal 的 start_point，而是落在二维码实际位置。快照锁内复核消息年龄（≤charging_qr_max_age_），
+// 过期或定位缺失返回 false，由调用方决定收口。
+bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & start, geometry_msgs::msg::Point & target)
 {
-  // 1) 取两路位姿快照：二维码相对位姿、当前 map 位姿。
+  // 1) 取两路位姿快照：二维码观测、当前 map 位姿。
   // 不同来源在各自锁内复制并复核新鲜度，计算阶段在锁外进行。
   byd_custom_msgs::msg::QrCode qr_snapshot;
   {
@@ -599,30 +609,30 @@ bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & 
     }
     qr_snapshot = current_qr_code_;
   }
+  // 自车在使用map 帧的位姿 carpose：二维码观测是相对量（车在二维码系下的位姿），
+  // 必须靠它才能换算到使用map 帧；同时兼作定位健康检查，定位缺失不应继续对接。
+  geometry_msgs::msg::PoseStamped pose;
   {
-    // 定位健康检查：修正链路本身只用二维码位姿（map 帧），但定位缺失时不应继续对接。
-    geometry_msgs::msg::PoseStamped pose;
     if (!lookupCurrentPose(pose))
     {
-      LOG_WARN("充电二维码修正终点前定位不可用");
+      LOG_WARN("充电二维码修正起点终点前定位不可用");
       return false;
     }
   }
-  const Point3D qr_point { qr_snapshot.x, qr_snapshot.y, qr_snapshot.theta };
 
-  // 2) 把终点对齐二维码横纵轴再写回 map 帧：二维码位姿按 map 帧解释，
-  //    world→QR 取「QR 位姿→map 原点」的坐标变换 R(-θ)(P-q)，把绝对值较小的分量置零
-  //    （只保留沿二维码主轴的偏差），再沿「map 原点→QR 位姿」转回 map。
-  //    旧实现以机器人位姿做 world 锚点且两变换参数颠倒：QR 远离 map 原点时
-  //    投影混入平移量、终点被甩到数米外；锚定 map 原点后 QR 上的点投影为 (0,0)，
-  //    几何上才是真正的二维码系投影。
+  // 2) 设置map→二维码：二维码坐标系在设置map 中的位姿=(起点 (x1s,y1s)，theta1z)，
+  //    theta1z 取「由终点指向起点」的方位角，使二维码主轴与充电直线方向一致。
+  //    辅助函数的第二参为 map 原点（恒等位姿）时，返回「map 坐标→该位姿坐标系坐标」的
+  //    刚体变换，正好是 设置map→二维码。
+  const double theta1z = std::atan2(start.y - target.y, start.x - target.x);
   const Point3D map_origin { 0.0, 0.0, 0.0 };
-  const Eigen::Matrix3d tf_qr_w = getTransformMatrixFromAToB(qr_point, map_origin);
-  const Eigen::Matrix3d tf_w_qr = getTransformMatrixFromAToB(map_origin, qr_point);
+  const Point3D qr_in_setmap { start.x, start.y, theta1z };
+  const Eigen::Matrix3d tf_setmap_qr = getTransformMatrixFromAToB(qr_in_setmap, map_origin);
 
-  Eigen::Vector3d tp_in_world(target.x, target.y, 1.0);
-  Eigen::Vector3d tp_in_qr = tf_qr_w * tp_in_world;
-  // 把充电点对齐二维码横纵轴：绝对值小的分量置零，只保留沿充电方向的主偏差。
+  // 3) 目标点投到二维码系：几何上 x1t,y1t 与起点共直线（反平行于主轴），主偏差为沿线距离，
+  //    另一分量仅数值噪声。把绝对值较小的分量置零，保留主轴偏差 s。
+  Eigen::Vector3d tp_in_setmap(target.x, target.y, 1.0);
+  Eigen::Vector3d tp_in_qr = tf_setmap_qr * tp_in_setmap;
   if (std::abs(tp_in_qr(0)) > std::abs(tp_in_qr(1)))
   {
     tp_in_qr(1) = 0.0;
@@ -632,16 +642,34 @@ bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & 
     tp_in_qr(0) = 0.0;
   }
   tp_in_qr(2) = 1.0;
-  const Eigen::Vector3d tp_in_map = tf_w_qr * tp_in_qr;
-  target.x = tp_in_map(0);
-  target.y = tp_in_map(1);
 
-  if (!std::isfinite(target.x) || !std::isfinite(target.y))
+  // 4) 二维码→使用map：qrcode 报的是自车在二维码系下的位姿——x,y=自车相对二维码中心的
+  //    偏移量（m），theta=自车在二维码系下的航向（rad），不是二维码在 map 帧的绝对位姿。
+  //    carpose=自车在使用map 帧的位姿。同一辆车分别在两个基系（二维码系/使用map）下的位姿
+  //    observ 与 carpose，经 getTransformMatrixFromAToB(observ, carpose) 得到「二维码坐标→
+  //    使用map 坐标」的变换：T·p=R(cth-th)·p+car.xy-R(cth-th)·obs.xy，（0,0）即二维码中心
+  //    在使用map 帧中的位置。
+  const Point3D veh_in_qr { qr_snapshot.x, qr_snapshot.y, qr_snapshot.theta };
+  const Point3D carpose {
+    pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation)};
+  const Eigen::Matrix3d tf_qr_usemap = getTransformMatrixFromAToB(veh_in_qr, carpose);
+
+  Eigen::Vector3d start_in_qr(0.0, 0.0, 1.0);
+  const Eigen::Vector3d start_in_usemap = tf_qr_usemap * start_in_qr;
+  const Eigen::Vector3d target_in_usemap = tf_qr_usemap * tp_in_qr;
+  start.x = start_in_usemap(0);
+  start.y = start_in_usemap(1);
+  target.x = target_in_usemap(0);
+  target.y = target_in_usemap(1);
+
+  if (!std::isfinite(start.x) || !std::isfinite(start.y) ||
+      !std::isfinite(target.x) || !std::isfinite(target.y))
   {
-    LOG_ERROR("充电二维码修正出的终点含非有限坐标");
+    LOG_ERROR("充电二维码修正出的起点或终点含非有限坐标");
     return false;
   }
-  LOG_DEBUG("充电二维码修正终点完成：target=({:.3f},{:.3f})", target.x, target.y);
+  LOG_DEBUG("充电二维码三帧修正完成：start=({:.3f},{:.3f})，target=({:.3f},{:.3f})",
+    start.x, start.y, target.x, target.y);
   return true;
 }
 

@@ -225,7 +225,7 @@ regulated_navigator:
     # 充电对接路径生成插值步幅，单位米；路径从起点到终点按此间距均匀采样。
     charging_path_step: 0.04
     # 充电对接路径超过终点的延长距离，单位米；停车点落在目标点之后的容差。
-    charging_path_extension: 0.3
+    charging_path_extension: 0.1
     # 充电等待二维码的截止时长，单位秒；超时仍未等到二维码则任务失败。
     charging_qr_wait_timeout: 2.0
     # 二维码消息允许的最大年龄，单位秒；续态只消费比这更近的观测。
@@ -236,7 +236,7 @@ regulated_navigator:
     charging_checker_id: "charging_goal_checker"
     # 充电跟随的固定通道速度基准（m/s），不应低于 ChargingController 的 desired_linear_vel；
     # 固定通道 velocity_smoother 的 collision 门控以它放行控制器输出，0 会导致车不动。
-    charging_task_speed: 0.1
+    charging_task_speed: 0.2
     # 固定路径可视化话题。
     fixed_path_visualization_topic: "fixed_path_plan"
     # 固定路径边界 Marker 话题。
@@ -589,7 +589,7 @@ controller_server:
       # 里程采样新鲜度上限，单位秒；超过则控制环停走，不拿陈旧位姿算速度。
       charge_odom_max_age: 0.1
       # 期望前进线速度，单位米每秒。
-      desired_linear_vel: 0.1
+      desired_linear_vel: 0.2
       # 基础路径前视距离，单位米。
       lookahead_dist: 0.45
       # 速度缩放前视的最小距离，单位米。
@@ -610,22 +610,22 @@ controller_server:
       start_speed_release_yaw_tolerance: 0.3490658503988659
       # 横向及航向误差连续达标的控制周期数；解除后本条路径不再重新限速。
       start_speed_release_stable_cycles: 10
-      # 允许直接跟踪的起点航向误差，单位弧度。
-      direct_tracking_max_yaw_error: 0.2617993877991494
-      # 大横向偏差时结束原地对齐的航向容差，3 度，单位弧度。
-      initial_yaw_tolerance: 0.05235987755982989
+      # 允许直接跟踪的起点航向误差，5 度，单位弧度。
+      direct_tracking_max_yaw_error: 0.08726646259971647
+      # 大横向偏差时结束原地对齐的航向容差，约 5 度，单位弧度。
+      initial_yaw_tolerance: 0.087
       # 原地对齐角速度，单位弧度每秒。
-      rotate_to_heading_angular_vel: 0.4
+      rotate_to_heading_angular_vel: 0.6
       # 角加速度上限，单位弧度每二次方秒。
       max_angular_accel: 0.8
       # 起点原地对齐角速度比例增益。
       rotate_to_heading_kp: 1.5
       # 接近目标时允许的最小线速度，单位米每秒。
       min_approach_linear_velocity: 0.02
-      # 进入目标减速区的距离，单位米。
-      approach_velocity_scaling_dist: 0.7
+      # 进入目标减速区的距离，0.4 米起进入制动并过渡到蠕动，单位米。
+      approach_velocity_scaling_dist: 0.4
       # 终点减速计算使用的线性减速度，单位米每二次方秒。
-      goal_linear_deceleration: 0.2
+      goal_linear_deceleration: 0.1
       # 终点微量接近速度，单位米每秒。
       goal_final_approach_velocity: 0.015
       # 终点制动反应预留时间，单位秒。

@@ -23,7 +23,7 @@ from byd_custom_msgs.msg import BatteryState
 #       python3 fake_battery_state.py 2.0 30.0 48.0
 # 默认 30s 后出现 2.0A 充电电流（阈值 0.05A），电池电压 48V。
 CHARGING_CURRENT_A = float(sys.argv[1]) if len(sys.argv) > 1 else 2.0
-DELAY_S = float(sys.argv[2]) if len(sys.argv) > 2 else 5.0
+DELAY_S = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
 VOLTAGE_V = float(sys.argv[3]) if len(sys.argv) > 3 else 48.0
 
 rclpy.init()

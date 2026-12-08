@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-# 模拟充电二维码发布器：10Hz 持续发 /qrcode，坐标与上次充电起点一致 (9.16, -4.37) m。
+# 模拟充电二维码发布器：10Hz 持续发 /qrcode。
+# 坐标语义是「自车相对二维码中心」的观测（相对量），NOT 二维码在 map 帧的绝对位姿：
+# x/y = 自车在二维码系下的偏移量（mm，沿二维码前后/左右），theta = 自车在二维码系下的航向（度）。
+# navigator 用自车正在使用的 map 位姿（carpose）把它换算成 二维码→使用map。
 # 时间戳用节点时钟实时打——这是 ros2 topic pub 做不到的（它构造一次消息后 stamp 不再刷新，
 # 会被 navigator 的 charging_qr_max_age=0.5s 新鲜度闸门判过期）。
 # 时钟源自动探测：有 /clock（Gazebo 模拟时钟）就跟 navigator 一样用 sim time，
@@ -12,11 +15,12 @@ from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
 from byd_custom_msgs.msg import QrCode
 
-# 用法: python3 fake_charging_qr.py [x_mm] [y_mm] [theta_deg]
-#       python3 fake_charging_qr.py 9160.0 -4370.0 0.0
-# 坐标为二维码在 map 帧的位姿（mm/度），默认与充电测试起点一致 (9.16, -4.37) m。
-QR_X_MM = float(sys.argv[1]) if len(sys.argv) > 1 else 9160.0
-QR_Y_MM = float(sys.argv[2]) if len(sys.argv) > 2 else -4370.0
+# 用法: python3 fake_charging_qr.py [offset_x_mm] [offset_y_mm] [theta_deg]
+#       python3 fake_charging_qr.py 1.0 -1.01 0.0
+# 坐标为自车相对二维码中心的偏移量（mm）+自车在二维码系下的航向（度）：默认自车基本压在
+# 二维码中心（1mm 前进、-1.01mm 左侧），车头在二维码系下朝 0 度。
+QR_X_MM = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+QR_Y_MM = float(sys.argv[2]) if len(sys.argv) > 2 else -1.01
 QR_THETA_DEG = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
 
 rclpy.init()
@@ -57,7 +61,8 @@ def tick():
 
 node.create_timer(0.1, tick)  # 10Hz 持续发，任何时刻帧龄 ≤0.1s
 print(f'[fake_charging_qr] 以 10Hz 发布 /qrcode: tag=1, '
-      f'({QR_X_MM / 1000.0:.3f}, {QR_Y_MM / 1000.0:.3f}) m, theta={QR_THETA_DEG}°，Ctrl+C 退出')
+      f'自车在二维码系下偏移=({QR_X_MM / 1000.0:.4f}, {QR_Y_MM / 1000.0:.4f}) m, '
+      f'航向={QR_THETA_DEG}°，Ctrl+C 退出')
 try:
     rclpy.spin(node)
 except KeyboardInterrupt:
