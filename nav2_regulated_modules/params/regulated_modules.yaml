@@ -615,19 +615,19 @@ controller_server:
       # 大横向偏差时结束原地对齐的航向容差，约 5 度，单位弧度。
       initial_yaw_tolerance: 0.087
       # 原地对齐角速度，单位弧度每秒。
-      rotate_to_heading_angular_vel: 0.6
+      rotate_to_heading_angular_vel: 0.2
       # 角加速度上限，单位弧度每二次方秒。
       max_angular_accel: 0.8
       # 起点原地对齐角速度比例增益。
       rotate_to_heading_kp: 1.5
       # 接近目标时允许的最小线速度，单位米每秒。
-      min_approach_linear_velocity: 0.02
+      min_approach_linear_velocity: 0.005
       # 进入目标减速区的距离，0.4 米起进入制动并过渡到蠕动，单位米。
       approach_velocity_scaling_dist: 0.4
       # 终点减速计算使用的线性减速度，单位米每二次方秒。
       goal_linear_deceleration: 0.1
       # 终点微量接近速度，单位米每秒。
-      goal_final_approach_velocity: 0.015
+      goal_final_approach_velocity: 0.008
       # 终点制动反应预留时间，单位秒。
       goal_braking_reaction_time: 0.1
       # 终点制动安全裕量，单位米。

@@ -518,14 +518,14 @@ void RegulatedNavigator::publishChargingSpeedLimit(const double speed)
 // 重计算与路径下发由 handleChargingAccepted 起的消费定时器在 AWAIT_QR 认领时承担一次。
 void RegulatedNavigator::qrCodeMsgCallback(const byd_custom_msgs::msg::QrCode::SharedPtr msg)
 {
-  LOG_INFO("qrcode tag:{}, x:{}, y:{}, theta:{}", msg->tag, msg->x, msg->y, msg->theta);
+  // LOG_INFO("qrcode tag:{}, x:{}, y:{}, theta:{}", msg->tag, msg->x, msg->y, msg->theta);
 
   std::lock_guard<std::mutex> lock(qr_code_mutex_);
   current_qr_code_ = *msg;
   // 原始数据为 mm 和角度，需要转换为 m 和弧度
   current_qr_code_.x = current_qr_code_.x / 1000.0;
   current_qr_code_.y = current_qr_code_.y / 1000.0;
-  current_qr_code_.theta = (current_qr_code_.theta / 180.0) * M_PI;
+  current_qr_code_.theta = ((current_qr_code_.theta-3.1) / 180.0) * M_PI;
   if (current_qr_code_.theta > M_PI)
   {
     current_qr_code_.theta -= 2 * M_PI;
@@ -620,19 +620,74 @@ bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & 
     }
   }
 
+  const Point3D veh_in_qr { qr_snapshot.x, qr_snapshot.y, qr_snapshot.theta };
+  LOG_INFO("veh_in_qr: ({:.3f}, {:.3f}, {:.3f})", veh_in_qr.x, veh_in_qr.y, veh_in_qr.theta);
+  const Point3D carpose { pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation) };
+  LOG_INFO("carpose: ({:.3f}, {:.3f}, {:.3f})", carpose.x, carpose.y, carpose.theta);
+
+  const Eigen::Matrix3d tf_usemap_qr = getTransformMatrixFromAToB(carpose, veh_in_qr);
+  LOG_INFO("tf_usemap_qr:\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]",
+    tf_usemap_qr(0,0), tf_usemap_qr(0,1), tf_usemap_qr(0,2),
+    tf_usemap_qr(1,0), tf_usemap_qr(1,1), tf_usemap_qr(1,2),
+    tf_usemap_qr(2,0), tf_usemap_qr(2,1), tf_usemap_qr(2,2));
+  Eigen::Vector3d tp_in_usemap(target.x, target.y, 1.0);
+  Eigen::Vector3d tp_in_qr = tf_usemap_qr * tp_in_usemap;
+  LOG_INFO("tp_in_qr: ({:.3f}, {:.3f}, {:.3f})", tp_in_qr(0), tp_in_qr(1), tp_in_qr(2));
+  if (std::abs(tp_in_qr(0)) > std::abs(tp_in_qr(1)))
+  {
+      tp_in_qr(1) = 0.0;
+  }
+  else
+  {
+      tp_in_qr(0) = 0.0;
+  }
+  tp_in_qr(2) = 1.0;
+
+  const Eigen::Matrix3d tf_qr_usemap = getTransformMatrixFromAToB(veh_in_qr, carpose);
+  LOG_INFO("tf_qr_usemap:\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]",
+    tf_qr_usemap(0,0), tf_qr_usemap(0,1), tf_qr_usemap(0,2),
+    tf_qr_usemap(1,0), tf_qr_usemap(1,1), tf_qr_usemap(1,2),
+    tf_qr_usemap(2,0), tf_qr_usemap(2,1), tf_qr_usemap(2,2));
+  const Eigen::Vector3d target_in_usemap = tf_qr_usemap * tp_in_qr;
+  target.x = target_in_usemap(0);
+  target.y = target_in_usemap(1);
+
+  if (!std::isfinite(start.x) || !std::isfinite(start.y) ||
+      !std::isfinite(target.x) || !std::isfinite(target.y))
+  {
+    LOG_ERROR("充电二维码修正出的起点或终点含非有限坐标");
+    return false;
+  }
+  LOG_DEBUG("充电二维码三帧修正完成：start=({:.3f},{:.3f})，target=({:.3f},{:.3f})",
+    start.x, start.y, target.x, target.y);
+  return true;
+}
+
+}
+// namespace nav2_regulated_modules
+
+/*
+
   // 2) 设置map→二维码：二维码坐标系在设置map 中的位姿=(起点 (x1s,y1s)，theta1z)，
   //    theta1z 取「由终点指向起点」的方位角，使二维码主轴与充电直线方向一致。
   //    辅助函数的第二参为 map 原点（恒等位姿）时，返回「map 坐标→该位姿坐标系坐标」的
   //    刚体变换，正好是 设置map→二维码。
-  const double theta1z = std::atan2(start.y - target.y, start.x - target.x);
+  const double theta1z = std::atan2(target.y - start.y, target.x - start.x);
   const Point3D map_origin { 0.0, 0.0, 0.0 };
   const Point3D qr_in_setmap { start.x, start.y, theta1z };
+  LOG_INFO("qr_in_setmap: ({:.3f}, {:.3f}, {:.3f})", qr_in_setmap.x, qr_in_setmap.y, qr_in_setmap.theta);
   const Eigen::Matrix3d tf_setmap_qr = getTransformMatrixFromAToB(qr_in_setmap, map_origin);
+  LOG_INFO("tf_setmap_qr:\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]",
+      tf_setmap_qr(0,0), tf_setmap_qr(0,1), tf_setmap_qr(0,2),
+      tf_setmap_qr(1,0), tf_setmap_qr(1,1), tf_setmap_qr(1,2),
+      tf_setmap_qr(2,0), tf_setmap_qr(2,1), tf_setmap_qr(2,2));
 
   // 3) 目标点投到二维码系：几何上 x1t,y1t 与起点共直线（反平行于主轴），主偏差为沿线距离，
   //    另一分量仅数值噪声。把绝对值较小的分量置零，保留主轴偏差 s。
   Eigen::Vector3d tp_in_setmap(target.x, target.y, 1.0);
+  LOG_INFO("tp_in_setmap: ({:.3f}, {:.3f}, {:.3f})", tp_in_setmap(0), tp_in_setmap(1), tp_in_setmap(2));
   Eigen::Vector3d tp_in_qr = tf_setmap_qr * tp_in_setmap;
+  LOG_INFO("tp_in_qr: ({:.3f}, {:.3f}, {:.3f})", tp_in_qr(0), tp_in_qr(1), tp_in_qr(2));
   if (std::abs(tp_in_qr(0)) > std::abs(tp_in_qr(1)))
   {
     tp_in_qr(1) = 0.0;
@@ -650,9 +705,14 @@ bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & 
   //    使用map 坐标」的变换：T·p=R(cth-th)·p+car.xy-R(cth-th)·obs.xy，（0,0）即二维码中心
   //    在使用map 帧中的位置。
   const Point3D veh_in_qr { qr_snapshot.x, qr_snapshot.y, qr_snapshot.theta };
-  const Point3D carpose {
-    pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation)};
+  LOG_INFO("veh_in_qr: ({:.3f}, {:.3f}, {:.3f})", veh_in_qr.x, veh_in_qr.y, veh_in_qr.theta);
+  const Point3D carpose { pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation)};
+  LOG_INFO("carpose: ({:.3f}, {:.3f}, {:.3f})", carpose.x, carpose.y, carpose.theta);
   const Eigen::Matrix3d tf_qr_usemap = getTransformMatrixFromAToB(veh_in_qr, carpose);
+  LOG_INFO("tf_qr_usemap:\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]\n[{:.3f}, {:.3f}, {:.3f}]",
+      tf_qr_usemap(0,0), tf_qr_usemap(0,1), tf_qr_usemap(0,2),
+      tf_qr_usemap(1,0), tf_qr_usemap(1,1), tf_qr_usemap(1,2),
+      tf_qr_usemap(2,0), tf_qr_usemap(2,1), tf_qr_usemap(2,2));
 
   Eigen::Vector3d start_in_qr(0.0, 0.0, 1.0);
   const Eigen::Vector3d start_in_usemap = tf_qr_usemap * start_in_qr;
@@ -662,16 +722,4 @@ bool RegulatedNavigator::correctChargingTargetToMap(geometry_msgs::msg::Point & 
   target.x = target_in_usemap(0);
   target.y = target_in_usemap(1);
 
-  if (!std::isfinite(start.x) || !std::isfinite(start.y) ||
-      !std::isfinite(target.x) || !std::isfinite(target.y))
-  {
-    LOG_ERROR("充电二维码修正出的起点或终点含非有限坐标");
-    return false;
-  }
-  LOG_DEBUG("充电二维码三帧修正完成：start=({:.3f},{:.3f})，target=({:.3f},{:.3f})",
-    start.x, start.y, target.x, target.y);
-  return true;
-}
-
-}
-// namespace nav2_regulated_modules
+*/
