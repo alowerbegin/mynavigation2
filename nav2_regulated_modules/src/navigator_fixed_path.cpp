@@ -29,7 +29,7 @@ void RegulatedNavigator::logFixedPathContext(const std::string & stage, const st
   for (const auto & node : fixed_execution_)
   {
     const double response_age = node.last_response == std::chrono::steady_clock::time_point() ? -1.0 : std::chrono::duration<double>(time - node.last_response).count();
-    LOG_INFO("固定路径生命周期：stage={}，service={}，service_ready={}，active={}，last_response_age_s={:.3f}，request_pending={}，required_age_s<=1.000", stage, node.client->get_service_name(), node.client->service_is_ready(), node.active, response_age, node.request.has_value());
+    LOG_INFO("固定路径生命周期：stage={}，service={}，service_ready={}，active={}，last_response_age_s={:.3f}，request_pending={}，required_age_s<=1.000", stage, node.client->get_service_name(), node.client->service_is_ready(), node.last_state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE, response_age, node.request.has_value());
   }
   if (!tf_buffer_)
   {

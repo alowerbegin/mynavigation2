@@ -15,7 +15,9 @@
 
 #include "nav2_lifecycle_manager/lifecycle_manager.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
@@ -193,6 +195,7 @@ LifecycleManager::createBondConnection(const std::string & node_name)
     bond_map_[node_name]->setHeartbeatTimeout(timeout_s);
     bond_map_[node_name]->setHeartbeatPeriod(0.10);
     bond_map_[node_name]->start();
+    const auto wait_started = std::chrono::steady_clock::now();
     if (
       !bond_map_[node_name]->waitUntilFormed(
         rclcpp::Duration(rclcpp::Duration::from_nanoseconds(timeout_ns / 2))))
@@ -202,6 +205,37 @@ LifecycleManager::createBondConnection(const std::string & node_name)
         "Server %s was unable to be reached after %0.2fs by bond. "
         "This server may be misconfigured.",
         node_name.c_str(), timeout_s);
+      if (node_name == "regulated_navigator")
+      {
+        const double waited_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_started).count();
+        try
+        {
+          const auto topic = get_node_topics_interface()->resolve_topic_name("bond");
+          const auto graph = get_node_graph_interface();
+          const auto publishers = graph->get_publishers_info_by_topic(topic, false);
+          const auto subscribers = graph->get_subscriptions_info_by_topic(topic, false);
+          const auto is_peer = [this, &node_name](const auto & endpoint)
+          {
+            return endpoint.node_name() == node_name && endpoint.node_namespace() == get_namespace();
+          };
+          const auto peer_publishers = std::count_if(publishers.begin(), publishers.end(), is_peer);
+          const auto peer_subscribers = std::count_if(subscribers.begin(), subscribers.end(), is_peer);
+          const char * reason = "PEER_ENDPOINTS_VISIBLE_BUT_BOND_NOT_FORMED";
+          if (peer_publishers == 0 || peer_subscribers == 0)
+          {
+            reason = "PEER_ENDPOINTS_NOT_FULLY_DISCOVERED";
+          }
+          else if (peer_publishers > 1 || peer_subscribers > 1)
+          {
+            reason = "MULTIPLE_PEER_ENDPOINTS";
+          }
+          RCLCPP_WARN(get_logger(), "规控导航器 bond 握手现场：reason=%s，topic=%s，id=%s，peer_publishers=%zu，peer_subscribers=%zu，total_publishers=%zu，total_subscribers=%zu，formation_timeout_s=%.3f，waited_s=%.3f，heartbeat_timeout_s=%.3f", reason, topic.c_str(), node_name.c_str(), static_cast<std::size_t>(peer_publishers), static_cast<std::size_t>(peer_subscribers), publishers.size(), subscribers.size(), timeout_s / 2.0, waited_s, timeout_s);
+        }
+        catch (const std::exception & error)
+        {
+          RCLCPP_WARN(get_logger(), "规控导航器 bond 握手现场：reason=GRAPH_QUERY_FAILED，id=%s，formation_timeout_s=%.3f，waited_s=%.3f，heartbeat_timeout_s=%.3f，detail=%s", node_name.c_str(), timeout_s / 2.0, waited_s, timeout_s, error.what());
+        }
+      }
       return false;
     }
     LOG_INFO("Server {} connected with bond.", node_name.c_str());

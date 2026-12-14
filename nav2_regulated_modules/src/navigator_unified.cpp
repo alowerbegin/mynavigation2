@@ -5,9 +5,16 @@
 #include <cmath>
 #include <utility>
 
+#include "spdlog/fmt/fmt.h"
+
 namespace nav2_regulated_modules
 {
 
+namespace
+{
+constexpr auto kExecutionStateTimeout = std::chrono::seconds(1);
+constexpr auto kLatticeExecutionTimeout = std::chrono::seconds(3);
+}
 
 // 按当前任务选择 FollowPath 客户端，单点任务进入 lattice_exec，业务固定路径进入 fixed_path_exec。
 rclcpp_action::Client<RegulatedNavigator::FollowPath>::SharedPtr RegulatedNavigator::followClient() const
@@ -40,20 +47,20 @@ bool RegulatedNavigator::unifiedStopped() const
     chassis_control_subscriber_->navigationOutputStopped(stopping_since_);
 }
 
-// 异步轮询两条执行通道的生命周期状态，超时请求从客户端移除，失效缓存按未激活处理。
+// 请求超时只移除在途请求，保留最后一次真实响应供状态新鲜度判断和诊断。
 void RegulatedNavigator::pollExecutionStates()
 {
   const auto time = std::chrono::steady_clock::now();
   for (auto * group : {&fixed_execution_, &lattice_execution_})
   {
+    const auto timeout = group == &lattice_execution_ ? kLatticeExecutionTimeout : kExecutionStateTimeout;
     for (std::size_t i = 0; i < group->size(); ++i)
     {
       auto & node = group->at(i);
-      if (node.request && time - node.last_request >= std::chrono::seconds(1))
+      if (node.request && time - node.last_request >= timeout)
       {
         node.client->remove_pending_request(*node.request);
         node.request.reset();
-        node.active = false;
       }
       if (node.request || !node.client->service_is_ready())
       {
@@ -64,7 +71,7 @@ void RegulatedNavigator::pollExecutionStates()
         [group, i](rclcpp::Client<StateService>::SharedFuture future)
         {
           auto & state = group->at(i);
-          state.active = future.get()->current_state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+          state.last_state = future.get()->current_state;
           state.last_response = std::chrono::steady_clock::now();
           state.request.reset();
         }).request_id;
@@ -75,16 +82,95 @@ void RegulatedNavigator::pollExecutionStates()
 // 检查所选通道的 Action 可发现性及最近一秒内的 Active 状态，Lattice 还要求规划服务可用。
 bool RegulatedNavigator::executionReady(const bool lattice) const
 {
-  const auto & nodes = lattice ? lattice_execution_ : fixed_execution_;
-  const auto time = std::chrono::steady_clock::now();
   const auto & client = lattice ? lattice_follow_client_ : follow_client_;
   return client && client->action_server_is_ready() &&
-    (!lattice || compute_pose_client_->action_server_is_ready()) && !nodes.empty() &&
+    (!lattice || (compute_pose_client_ && compute_pose_client_->action_server_is_ready())) &&
+    executionNodesReady(lattice, std::chrono::steady_clock::now(), kExecutionStateTimeout);
+}
+
+bool RegulatedNavigator::executionNodesReady(
+  const bool lattice, const std::chrono::steady_clock::time_point time,
+  const std::chrono::seconds response_timeout) const
+{
+  const auto & nodes = lattice ? lattice_execution_ : fixed_execution_;
+  return !nodes.empty() &&
     std::all_of(nodes.begin(), nodes.end(),
-      [time](const auto & node)
+      [time, response_timeout](const auto & node)
       {
-        return node.active && time - node.last_response <= std::chrono::seconds(1);
+        return node.last_state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
+          time - node.last_response <= response_timeout;
       });
+}
+
+// 运行中的自主任务分别容忍两个 Action 的短时发现抖动，明确收到非 Active 状态仍立即失效。
+std::optional<std::string> RegulatedNavigator::executionChannelFailure(const bool lattice)
+{
+  using Clock = std::chrono::steady_clock;
+  const auto time = Clock::now();
+  const auto & client = lattice ? lattice_follow_client_ : follow_client_;
+  const bool follow_ready = client && client->action_server_is_ready();
+  const bool plan_ready = !lattice || (compute_pose_client_ && compute_pose_client_->action_server_is_ready());
+  const auto unavailable_time = [time](const bool ready, auto & since)
+  {
+    if (ready)
+    {
+      since.reset();
+      return Clock::duration::zero();
+    }
+    if (!since)
+    {
+      since = time;
+    }
+    return time - *since;
+  };
+  const auto follow_unavailable = lattice ? unavailable_time(follow_ready, lattice_follow_unavailable_since_) : Clock::duration::zero();
+  const auto plan_unavailable = lattice ? unavailable_time(plan_ready, lattice_plan_unavailable_since_) : Clock::duration::zero();
+  const bool follow_ok = lattice ? follow_unavailable < kLatticeExecutionTimeout : follow_ready;
+  const bool plan_ok = plan_unavailable < kLatticeExecutionTimeout;
+  const bool actions_ok = follow_ok && plan_ok;
+  const auto timeout = lattice ? kLatticeExecutionTimeout : kExecutionStateTimeout;
+  const bool nodes_ok = executionNodesReady(lattice, time, timeout);
+  if (actions_ok && nodes_ok)
+  {
+    return std::nullopt;
+  }
+
+  const auto & nodes = lattice ? lattice_execution_ : fixed_execution_;
+  const char * channel = lattice ? "lattice_exec" : "fixed_path_exec";
+  const double follow_unavailable_s = std::chrono::duration<double>(follow_unavailable).count();
+  const double plan_unavailable_s = std::chrono::duration<double>(plan_unavailable).count();
+  std::string failure = fmt::format("当前导航通道生命周期失效，channel={}，phase={}，follow_sequence={}，timeout_s={}", channel, frozen_phase_.empty() ? "-" : frozen_phase_, follow_sequence_, timeout.count());
+  if (!follow_ok)
+  {
+    failure += lattice ? fmt::format("，action=FollowPath，reason=DISCOVERY_TIMEOUT，unavailable_s={:.3f}", follow_unavailable_s) : "，action=FollowPath，reason=ACTION_NOT_READY";
+  }
+  if (!plan_ok)
+  {
+    failure += fmt::format("，action=ComputePathToPose，reason=DISCOVERY_TIMEOUT，unavailable_s={:.3f}", plan_unavailable_s);
+  }
+  if (nodes.empty())
+  {
+    failure += "，reason=NO_EXECUTION_NODES";
+  }
+  LOG_WARN("导航通道失效现场：channel={}，generation={}，state={}，phase={}，follow_sequence={}，follow_ready={}，follow_unavailable_s={:.3f}，compute_ready={}，compute_unavailable_s={:.3f}，actions_ok={}，nodes_ok={}，execution_nodes={}，timeout_s={}", channel, task_.generation, static_cast<int>(task_.state), frozen_phase_, follow_sequence_, follow_ready, follow_unavailable_s, plan_ready, plan_unavailable_s, actions_ok, nodes_ok, nodes.size(), timeout.count());
+  for (const auto & node : nodes)
+  {
+    const bool received = node.last_response != Clock::time_point{};
+    const auto response_age = time - node.last_response;
+    const bool active = node.last_state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+    const bool stale = response_age > timeout;
+    const char * reason = !received ? "NO_RESPONSE" : !active ? "NOT_ACTIVE" : stale ? "STALE_RESPONSE" : "OK";
+    const double response_age_s = received ? std::chrono::duration<double>(response_age).count() : -1.0;
+    const double request_age_s = node.request ? std::chrono::duration<double>(time - node.last_request).count() : -1.0;
+    const auto * service = node.client->get_service_name();
+    const bool service_ready = node.client->service_is_ready();
+    LOG_WARN("导航通道生命周期快照：generation={}，service={}，reason={}，service_ready={}，last_state={}({})，response_age_s={:.3f}，request_pending={}，request_age_s={:.3f}", task_.generation, service, reason, service_ready, node.last_state.label, node.last_state.id, response_age_s, node.request.has_value(), request_age_s);
+    if (!received || !active || stale)
+    {
+      failure += fmt::format("，[service={}，reason={}，service_ready={}，last_state={}({})，response_age_s={:.3f}，request_pending={}，request_age_s={:.3f}]", service, reason, service_ready, node.last_state.label, node.last_state.id, response_age_s, node.request.has_value(), request_age_s);
+    }
+  }
+  return failure;
 }
 
 // 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段；Lattice 准入保持。
@@ -113,7 +199,7 @@ bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
   }
   if (!executionReady(lattice))
   {
-    return deny("EXECUTION_NOT_READY：FollowPath 不可用，或执行节点未 Active／生命周期响应超过 1 s");
+    return deny("EXECUTION_NOT_READY：当前通道的 Action 不可用，或执行节点未 Active／生命周期响应超过 1 s");
   }
   if (!chassis_control_subscriber_->canStartNavigation())
   {
@@ -201,13 +287,15 @@ bool RegulatedNavigator::monitorUnified()
   }
   if (task_.type != TaskType::NONE)
   {
-    if (!executionReady(task_.type == TaskType::TO_POSE))
+    if (const auto failure = executionChannelFailure(task_.type == TaskType::TO_POSE))
     {
-      cancelTask("当前导航通道生命周期失效");
+      cancelTask(*failure);
       return true;
     }
     return false;
   }
+  lattice_follow_unavailable_since_.reset();
+  lattice_plan_unavailable_since_.reset();
   // 充电跟随同样受固定通道生命周期守护：执行节点掉活即内部取消充电，不等 FollowPath 超时。
   if (chargingFollowActive() && !executionReady(false))
   {

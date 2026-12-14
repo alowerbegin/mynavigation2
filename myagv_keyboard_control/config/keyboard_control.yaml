@@ -8,4 +8,4 @@ myagv_keyboard_control:
     angular_speed: 0.3  # rad/s，左转／右转幅值。
     max_linear_speed: 0.3  # m/s，键盘侧限幅，下游仍有独立限幅。
     max_angular_speed: 0.3  # rad/s。
-    command_timeout: 0.02  # s，最后一次方向键输入后超时停车；0 表示关闭按键超时。
+    command_timeout: 0.5  # s，最后一次方向键输入后超时停车；0 表示关闭按键超时。

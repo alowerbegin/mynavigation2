@@ -285,6 +285,10 @@ private:
   bool admitUnified(bool lattice, std::string * reason = nullptr);
   // 检查所选通道的 Action 可发现性及最近一秒内的 Active 状态，Lattice 还要求规划服务可用。
   bool executionReady(bool lattice) const;
+  bool executionNodesReady(
+    bool lattice, std::chrono::steady_clock::time_point time,
+    std::chrono::seconds response_timeout) const;
+  std::optional<std::string> executionChannelFailure(bool lattice);
   // 先轮询状态并处理取消，再等待旧子任务收口和停稳，最后启动仍有效的待执行 Goal。返回 true 表示本周期由交接流程接管。
   bool monitorUnified();
   // 异步轮询两条执行通道的生命周期状态，超时请求从客户端移除，失效缓存按未激活处理。
@@ -305,13 +309,15 @@ private:
   struct ExecutionNode
   {
     rclcpp::Client<StateService>::SharedPtr client;
-    bool active = false;
+    lifecycle_msgs::msg::State last_state;
     std::optional<int64_t> request;
     std::chrono::steady_clock::time_point last_request;
     std::chrono::steady_clock::time_point last_response;
   };
   std::vector<ExecutionNode> fixed_execution_;
   std::vector<ExecutionNode> lattice_execution_;
+  std::optional<std::chrono::steady_clock::time_point> lattice_follow_unavailable_since_;
+  std::optional<std::chrono::steady_clock::time_point> lattice_plan_unavailable_since_;
   std::shared_ptr<NavigatePoseHandle> pending_pose_;
   std::shared_ptr<NavigationServiceHandle> pending_fixed_;
   nav_msgs::msg::Path pending_path_;
