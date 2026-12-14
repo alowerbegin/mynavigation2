@@ -21,6 +21,7 @@
 #include <limits>
 
 #include "lifecycle_msgs/msg/state.hpp"
+#include "nav2_core/charging_detection_goal_checker.hpp"
 #include "nav2_core/exceptions.hpp"
 #include "nav2_core/path_aware_goal_checker.hpp"
 #include "nav2_core/terminal_aware_controller.hpp"
@@ -567,6 +568,16 @@ void ControllerServer::publishZeroVelocity() {
 }
 
 bool ControllerServer::isGoalReached() {
+  // 充电电流检测短路：检测到新鲜充电电流即判完成并停车，不再等几何容差与停稳复核。
+  // 不管本车距路径终点多远，电流到达即立刻收口零速（用户要求：检测到充电电流立刻停车）。
+  // 前提是真实上桩时电流只在接触后出现；过早电流属异常工况，同样按此规则停住。
+  // 循环跳出后按 publish_zero_velocity 收口零速，底盘停止。
+  auto * charging_detection_checker = dynamic_cast<nav2_core::ChargingDetectionGoalChecker *>(goal_checkers_[current_goal_checker_].get());
+  if (charging_detection_checker && charging_detection_checker->chargingCurrentDetected())
+  {
+    LOG_INFO("检测到充电电流，立即完成 FollowPath 并停车");
+    return true;
+  }
   geometry_msgs::msg::PoseStamped pose;
 
   if (!getRobotPose(pose)) {

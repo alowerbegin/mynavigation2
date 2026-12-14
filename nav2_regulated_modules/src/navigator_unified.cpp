@@ -87,9 +87,10 @@ bool RegulatedNavigator::executionReady(const bool lattice) const
       });
 }
 
-// 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段。
+// 固定路径接收时保留底盘新鲜停稳及旧请求收口检查，将收尾后的新反馈／静默窗口留到排队启动阶段；Lattice 准入保持。
 bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
 {
+  // 拒绝工具：逐条准入分支失败时写入 reason 并拒绝；条件不满足的分支不会调用到这里。
   const auto deny = [reason](const char * message)
   {
     if (reason)
@@ -105,6 +106,10 @@ bool RegulatedNavigator::admitUnified(const bool lattice, std::string * reason)
   if (pending_fixed_ || pending_pose_ || task_.state == NavigationState::CANCELING)
   {
     return deny("HANDOVER_PENDING：已有排队 Goal 或旧任务正在取消交接");
+  }
+  if (chargingTaskActive())
+  {
+    return deny("CHARGING_ACTIVE：充电任务占用车辆（含等待二维码阶段）");
   }
   if (!executionReady(lattice))
   {
@@ -202,6 +207,12 @@ bool RegulatedNavigator::monitorUnified()
       return true;
     }
     return false;
+  }
+  // 充电跟随同样受固定通道生命周期守护：执行节点掉活即内部取消充电，不等 FollowPath 超时。
+  if (chargingFollowActive() && !executionReady(false))
+  {
+    cancelChargingTask("充电固定执行通道生命周期失效");
+    return true;
   }
   if (!pending_pose_ && !pending_fixed_)
   {
