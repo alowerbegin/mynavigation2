@@ -68,8 +68,8 @@ class NavigationRewrittenYaml(RewrittenYaml):
         # 此基线块提供障碍检查开关，当前半自主规划器由下方固定选择为 Lattice。
         profile = (config.get('autonomous_fixed_profile') or {}).get('ros__parameters') or {}
         obstacle_check_enabled = bool(profile.get('obstacle_check_enabled', True))
-        # 当前 diff 基元含 16 个朝向，间隔 22.5°；最终航向容差约 9°，由包装器和协调器分别复核。
-        lattice_yaw = 0.15726646259971647
+        # 当前 diff 基元含 16 个朝向，间隔 22.5°；最终航向验收收紧到 3°。
+        lattice_yaw = 0.05235987755982988
         lattice_file = os.path.join(
             get_package_share_directory('nav2_smac_planner'),
             'sample_primitives', '5cm_resolution', '0.5m_turning_radius', 'diff', 'output.json')
@@ -104,14 +104,18 @@ class NavigationRewrittenYaml(RewrittenYaml):
                          goal_checker_id='autonomous_fixed_goal_checker', use_smoother=False,
                          progress_timeout=10.0, replan_frequency=1.0,
                          autonomous_fixed_xy_tolerance=final_xy,
+                         # 最终航向与 controller 的 final goal checker 保持同一 3° 门限。
+                         autonomous_fixed_yaw_tolerance=0.05235987755982988,
                          # 中间段复核容差与 cusp goal checker 对齐；状态格模式的终点旋转会带来厘米级滑移。
-                         autonomous_fixed_cusp_xy_tolerance=0.02,
+                         autonomous_fixed_cusp_xy_tolerance=0.01,
                          # 分段判据必须与控制器一致，否则 navigator 认为的单段会被控制器再次切分。
                          autonomous_fixed_rotation_distance=0.025,
                          # 旋转段位置验收半径，与控制器 rotation_position_tolerance 保持一致。
                          autonomous_fixed_rotation_position_tolerance=0.05,
                          autonomous_fixed_short_pause_timeout=short_pause_timeout,
                          autonomous_fixed_resume_stable_duration=resume_stable_duration,
+                         # 换向段停稳后立即交接，避免再等一个 0.15s 恢复窗口。
+                         autonomous_fixed_cusp_resume_stable_duration=0.02,
                          autonomous_fixed_tracking_localization_timeout=tracking_localization_timeout,
                          autonomous_fixed_terminal_localization_distance=terminal_localization_distance)
         planner = config['planner_server']['ros__parameters']
@@ -143,7 +147,8 @@ class NavigationRewrittenYaml(RewrittenYaml):
             'plugin': 'nav2_regulated_modules::AutonomousFixedPathController',
             'tracker': tracker, 'settle_duration': 0.5,
             'brake_stable_duration': 0.2,
-            'cusp_settle_duration': 0.25, 'cusp_brake_stable_duration': 0.15,
+            'cusp_settle_duration': 0.10, 'cusp_brake_stable_duration': 0.08,
+            'rotation_capture_radius': 0.01,
             'terminal_review_timeout': 2.0,
             'terminal_capture_margin': 0.02,
             'terminal_trim_max_speed': 0.02, 'terminal_trim_max_step': 0.02,
@@ -154,6 +159,11 @@ class NavigationRewrittenYaml(RewrittenYaml):
             # 旋转段无位移可消除误差，位置验收放宽到 5 cm 以吸收格心量化。
             'rotation_distance': 0.025,
             'rotation_position_tolerance': 0.05,
+            # 换向链路：换向点捕获半径与实测过零速度门限。
+            'reversal_capture_radius': 0.01, 'reversal_cross_speed': 0.03,
+            # 旋转段到位门限：航向 2°、残余角速度 0.05 rad/s、位置捕获半径 3 cm，超时 8 s。
+            'rotation_gate_yaw': 0.0349065850398866, 'rotation_gate_rate': 0.05,
+            'rotation_timeout': 8.0,
             'localization_timeout': localization_timeout,
             'tracking_localization_timeout': tracking_localization_timeout,
             'terminal_localization_distance': terminal_localization_distance,
@@ -165,7 +175,7 @@ class NavigationRewrittenYaml(RewrittenYaml):
             'obstacle_check_enabled': obstacle_check_enabled,
         }
         final_yaw = lattice_yaw
-        cusp_xy = 0.02
+        cusp_xy = 0.01
         final_controller_xy = final_xy
         for name, xy, yaw in [('autonomous_fixed_goal_checker', final_controller_xy, final_yaw),
                               ('autonomous_fixed_cusp_checker', cusp_xy, 0.08726646259971647)]:
