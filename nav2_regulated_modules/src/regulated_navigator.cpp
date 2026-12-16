@@ -71,6 +71,7 @@ RegulatedNavigator::RegulatedNavigator(const rclcpp::NodeOptions & options) : na
   {
     declare_parameter("autonomous_fixed_short_pause_timeout", 0.5);
     declare_parameter("autonomous_fixed_resume_stable_duration", 0.15);
+    declare_parameter("autonomous_fixed_cusp_resume_stable_duration", 0.02);
     declare_parameter("autonomous_fixed_tracking_localization_timeout", 0.6);
     declare_parameter("autonomous_fixed_terminal_localization_distance", 0.5);
   }
@@ -181,10 +182,7 @@ nav2_util::CallbackReturn RegulatedNavigator::on_configure(const rclcpp_lifecycl
   progress_min_translation_ = get_parameter("progress_min_translation").as_double();
   localization_recovery_timeout_ = get_parameter("localization_recovery_timeout").as_double();
   localization_stable_duration_ = get_parameter("localization_stable_duration").as_double();
-  if (has_parameter("autonomous_fixed_resume_stable_duration"))
-  {
-    cusp_resume_stable_duration_ = get_parameter("autonomous_fixed_resume_stable_duration").as_double();
-  }
+  cusp_resume_stable_duration_ = get_parameter("autonomous_fixed_cusp_resume_stable_duration").as_double();
   fixed_path_step_ = get_parameter("fixed_path_step").as_double();
   fixed_path_max_speed_ = get_parameter("fixed_path_max_speed").as_double();
   fixed_path_boundary_half_width_ = get_parameter("fixed_path_boundary_half_width").as_double();
@@ -340,7 +338,7 @@ nav2_util::CallbackReturn RegulatedNavigator::on_configure(const rclcpp_lifecycl
   {
     const std::vector<std::string> fixed_parameters =
     {
-      "autonomous_fixed_max_speed", "autonomous_fixed_xy_tolerance", "autonomous_fixed_yaw_tolerance", "autonomous_fixed_cusp_xy_tolerance", "autonomous_fixed_rotation_distance", "autonomous_fixed_obstacle_timeout", "autonomous_fixed_resume_distance", "autonomous_fixed_short_pause_timeout", "autonomous_fixed_resume_stable_duration", "autonomous_fixed_tracking_localization_timeout", "autonomous_fixed_terminal_localization_distance"
+      "autonomous_fixed_max_speed", "autonomous_fixed_xy_tolerance", "autonomous_fixed_yaw_tolerance", "autonomous_fixed_cusp_xy_tolerance", "autonomous_fixed_rotation_distance", "autonomous_fixed_obstacle_timeout", "autonomous_fixed_resume_distance", "autonomous_fixed_short_pause_timeout", "autonomous_fixed_resume_stable_duration", "autonomous_fixed_cusp_resume_stable_duration", "autonomous_fixed_tracking_localization_timeout", "autonomous_fixed_terminal_localization_distance"
     };
     for (const auto & parameter : fixed_parameters)
     {

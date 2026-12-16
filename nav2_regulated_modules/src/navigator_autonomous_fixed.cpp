@@ -52,9 +52,37 @@ void RegulatedNavigator::freezeAutonomousPath(const nav_msgs::msg::Path & path)
     }
     frozen_path_ = path;
     frozen_segments_ = segments;
+    // 派发分组：只把“相邻且方向相反的一对平移段”合并成一次 FollowPath，
+    // 使换向在控制器内部连续完成；旋转段与终点前独立段仍各自派发。
+    frozen_groups_.clear();
+    for (std::size_t index = 0; index < segments.size();)
+    {
+      detail::FixedSegment group;
+      group.first = index;
+      group.last = index;
+      if (index + 1 < segments.size() && !segments[index].rotation && !segments[index + 1].rotation &&
+        segments[index].direction * segments[index + 1].direction < 0)
+      {
+        group.last = index + 1;
+      }
+      // 旋转段与相邻平移段并入同一次派发：段末捕获半径处停住，原地转向后直接加速，
+      // 中间不再经过停稳验收与起步限速重启。控制器一次最多接受四段、一个旋转段。
+      if (group.last + 1 < segments.size() && segments[group.last].rotation && !segments[group.last + 1].rotation)
+      {
+        group.last += 1;
+      }
+      else if (group.last + 2 < segments.size() && segments[group.last + 1].rotation &&
+        !segments[group.last + 2].rotation)
+      {
+        group.last += 2;
+      }
+      frozen_groups_.push_back(group);
+      index = group.last + 1;
+    }
+    frozen_group_ = 0;
+    frozen_segment_ = frozen_groups_.front().last;
+    frozen_cursor_ = frozen_segments_[frozen_groups_.front().first].first;
     frozen_fingerprint_ = detail::fixedPathFingerprint(path);
-    frozen_segment_ = 0;
-    frozen_cursor_ = segments.front().first;
     task_.total_path_length = 0.0;
     for (std::size_t i = 1; i < path.poses.size(); ++i)
     {
@@ -77,7 +105,8 @@ void RegulatedNavigator::freezeAutonomousPath(const nav_msgs::msg::Path & path)
 // 按单调游标截取当前原始路径段，检查偏离距离及旧跟踪终态，再发送带新执行标识的 FollowPath。
 void RegulatedNavigator::followFrozenSegment(const bool resume)
 {
-  if (frozen_segments_.empty() || frozen_segment_ >= frozen_segments_.size() || detail::fixedPathFingerprint(frozen_path_) != frozen_fingerprint_)
+  if (frozen_segments_.empty() || frozen_groups_.empty() || frozen_group_ >= frozen_groups_.size() ||
+    frozen_segment_ >= frozen_segments_.size() || detail::fixedPathFingerprint(frozen_path_) != frozen_fingerprint_)
   {
     failTask("冻结路径或执行段无效");
     return;
@@ -87,8 +116,13 @@ void RegulatedNavigator::followFrozenSegment(const bool resume)
   {
     return;
   }
-  const auto & segment = frozen_segments_[frozen_segment_];
-  const auto cursor = detail::advanceFixedCursor(frozen_path_, segment, frozen_cursor_, pose);
+  // 派发区间跨越换向对：从分组首段起点到末段终点，由控制器内部一次完成倒车／前进切换。
+  detail::FixedSegment span;
+  span.first = frozen_segments_[frozen_groups_[frozen_group_].first].first;
+  span.last = frozen_segments_[frozen_groups_[frozen_group_].last].last;
+  span.direction = frozen_segments_[frozen_groups_[frozen_group_].first].direction;
+  span.rotation = frozen_segments_[frozen_groups_[frozen_group_].first].rotation;
+  const auto cursor = detail::advanceFixedCursor(frozen_path_, span, frozen_cursor_, pose);
   if (detail::fixedDistance(pose, frozen_path_.poses[cursor]) > get_parameter("autonomous_fixed_resume_distance").as_double())
   {
     failTask("车辆偏离原固定路径，禁止生成恢复连接线");
@@ -96,17 +130,17 @@ void RegulatedNavigator::followFrozenSegment(const bool resume)
   }
   frozen_cursor_ = cursor;
   // 保留游标前一个原始采样点，使极短剩余段仍有真实切线，不添加新坐标。
-  frozen_dispatch_first_ = resume && cursor > segment.first ? cursor - 1 : segment.first;
-  if (!segment.rotation && frozen_dispatch_first_ >= segment.last)
+  frozen_dispatch_first_ = resume && cursor > span.first ? cursor - 1 : span.first;
+  if (!span.rotation && frozen_dispatch_first_ >= span.last)
   {
-    frozen_dispatch_first_ = segment.last - 1;
+    frozen_dispatch_first_ = span.last - 1;
   }
   nav_msgs::msg::Path subpath;
   subpath.header = frozen_path_.header;
   frozen_execution_id_ = std::max(now().nanoseconds(), frozen_last_dispatch_id_ + 1);
   frozen_last_dispatch_id_ = frozen_execution_id_;
   subpath.header.stamp = rclcpp::Time(frozen_execution_id_, get_clock()->get_clock_type());
-  subpath.poses.assign(frozen_path_.poses.begin() + frozen_dispatch_first_, frozen_path_.poses.begin() + segment.last + 1);
+  subpath.poses.assign(frozen_path_.poses.begin() + frozen_dispatch_first_, frozen_path_.poses.begin() + span.last + 1);
   frozen_phase_ = "DISPATCHING";
   frozen_soft_pause_since_.reset();
   frozen_localization_reason_.clear();
@@ -121,17 +155,19 @@ void RegulatedNavigator::followFrozenSegment(const bool resume)
 void RegulatedNavigator::finishFrozenSegment()
 {
   geometry_msgs::msg::PoseStamped pose;
-  const auto & segment = frozen_segments_.at(frozen_segment_);
-  const bool final = frozen_segment_ + 1 == frozen_segments_.size();
+  const auto & group = frozen_groups_.at(frozen_group_);
+  const auto & segment = frozen_segments_.at(group.last);
+  const bool final = frozen_group_ + 1 == frozen_groups_.size();
   const auto & target = final ? task_.goal : frozen_path_.poses[segment.last];
   // 中间段复核容差可配置：状态格模式下终点旋转会引起厘米级滑移，需与 cusp goal checker 对齐。
   // 旋转段没有位移可供收敛，与控制器一样改用独立的位置验收半径。
   const double cusp_xy = get_parameter("autonomous_fixed_cusp_xy_tolerance").as_double();
   const double rotation_xy = get_parameter("autonomous_fixed_rotation_position_tolerance").as_double();
-  const double xy = final && !segment.rotation ? 0.030 : final ? get_parameter("autonomous_fixed_xy_tolerance").as_double()
+  const double xy = final ? get_parameter("autonomous_fixed_xy_tolerance").as_double()
                           : (segment.rotation && rotation_xy > 0.0 ? std::max(cusp_xy, rotation_xy) : cusp_xy);
   const double yaw = final ? get_parameter("autonomous_fixed_yaw_tolerance").as_double() : 0.08726646259971647;
-  if (!lookupCurrentPose(pose) || !fixedVelocityStopped() || detail::fixedDistance(pose, target) > xy || ((!final || segment.rotation) && std::abs(detail::fixedAngle(tf2::getYaw(pose.pose.orientation) - tf2::getYaw(target.pose.orientation))) > yaw))
+  if (!lookupCurrentPose(pose) || !fixedVelocityStopped() || detail::fixedDistance(pose, target) > xy ||
+    std::abs(detail::fixedAngle(tf2::getYaw(pose.pose.orientation) - tf2::getYaw(target.pose.orientation))) > yaw)
   {
     failTask("固定子路径返回成功，但目标位姿或新鲜停稳复核未通过");
     return;
@@ -144,8 +180,9 @@ void RegulatedNavigator::finishFrozenSegment()
     succeedTask();
     return;
   }
-  ++frozen_segment_;
-  frozen_cursor_ = frozen_segments_[frozen_segment_].first;
+  ++frozen_group_;
+  frozen_segment_ = frozen_groups_[frozen_group_].last;
+  frozen_cursor_ = frozen_segments_[frozen_groups_[frozen_group_].first].first;
   frozen_phase_ = "WAIT_RESUME";
   frozen_wait_since_ = now().seconds();
   frozen_stable_since_.reset();
@@ -278,7 +315,7 @@ void RegulatedNavigator::monitorFixedAutonomy()
       return;
     }
     const double stable_duration =
-      frozen_segment_ > 0 ? cusp_resume_stable_duration_ : localization_stable_duration_;
+      frozen_group_ > 0 ? cusp_resume_stable_duration_ : localization_stable_duration_;
     if (!detail::autonomousSettled(localized && fixedVelocityStopped() && frozen_outstanding_follows_ == 0, time, stable_duration, frozen_stable_since_))
     {
       return;
