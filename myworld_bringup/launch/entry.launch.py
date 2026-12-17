@@ -45,8 +45,8 @@ def generate_launch_description():
     use_collision_velocity_gate = LaunchConfiguration('use_collision_velocity_gate', default='false')
     use_obstacle_status = LaunchConfiguration('use_obstacle_status', default='true')
     use_car_op_status_sim = LaunchConfiguration('use_car_op_status_sim', default='true')
-    # ooii: 新接口 RobotMoveState（uint8 九值 0–8）；默认 7 = 静止。
-    car_op_status_value = LaunchConfiguration('car_op_status_value', default='7')
+    # ooii: 新接口 RobotMoveState（uint8 九值 0–8）；默认 1 = 正走（设计态 1 空载正走）。
+    car_op_status_value = LaunchConfiguration('car_op_status_value', default='1')
     car_op_status_topic = LaunchConfiguration('car_op_status_topic', default='/robot_move_state')
     use_collision_visualization = LaunchConfiguration('use_collision_visualization', default=default_collision_visualization)
     headless = LaunchConfiguration('headless', default='true')
@@ -135,7 +135,7 @@ def generate_launch_description():
         DeclareLaunchArgument('use_collision_visualization', default_value=default_collision_visualization, description='Enable collision boundary visualization; defaults true for fixed_path, false for other modes'),
         DeclareLaunchArgument('use_obstacle_status', default_value='true', description='With use_collision_monitor: start obstacle_status_translator and publish /collision_state (UInt8) and /obstacle_status_int (Int32). The translator never publishes /cmd_vel'),
         DeclareLaunchArgument('use_car_op_status_sim', default_value='true', description='With use_collision_monitor: start the default RobotMoveState source. It yields while another publisher on car_op_status_topic exists and resumes afterwards'),
-        DeclareLaunchArgument('car_op_status_value', default_value='7', description='ooii: car_op_status_sim hold robot_move_state 0-8 (7 = stationary)'),
+        DeclareLaunchArgument('car_op_status_value', default_value='1', description='ooii: car_op_status_sim hold robot_move_state 0-8 (1 = moving forward; 7 = stationary)'),
         DeclareLaunchArgument('car_op_status_topic', default_value='/robot_move_state', description='ooii: byd_custom_msgs/RobotMoveState topic shared by the default source and car_op_zones'),
         DeclareLaunchArgument('headless', default_value='true', description='Run only the Ignition Gazebo server by default; false enables Gazebo GUI'),
         DeclareLaunchArgument('navigation_stack_start_delay', default_value=navigation_stack_start_delay, description='Shared stack delay for sensors and external localization (s)'),

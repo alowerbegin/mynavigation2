@@ -49,6 +49,10 @@ V0.2 裁撤了负载维：只有 4（正走去放）隐含载货，按货框外�
 其余行走态按空载几何处理。5（方向未知）没有单向包络，落到静止的全向圆框，
 比任一单向框都保守；8（暂停）按静止包络处理。
 
+> TODO（ooii）：`doc/collision_zones/gen_zones.py` 已把状态 6 静止从同心圆改成微小矩形
+> （净空 前 0.08 / 后 0.05 / 侧 0.05），所以上面 43/45/46 行的 shape 列和「全向圆框更保守」
+> 这句待随设计定稿一起重写；本次只合默认状态值的改动，先留标记不动结论。
+
 `/motion_state` 里的 `v_car`／`w_car` 仍用于在该状态的档位里选档（按 `|v|` 或 `|w|`）。
 
 ## 档位
@@ -65,7 +69,7 @@ V0.2 裁撤了负载维：只有 4（正走去放）隐含载货，按货框外�
   决定档位；`car_op_zones` 以 BEST_EFFORT（SensorDataQoS）订阅，兼容运控的
   BEST_EFFORT 与仿真的 RELIABLE 发布端。没有它时 `v=w=0`，永远第 0 档。
 
-两个输入都缺时，框会一直停在 launch 默认状态（7 静止 / 第0档），启动日志会提示未收到
+两个输入都缺时，框会一直停在 launch 默认状态（1 正走 / 第0档），启动日志会提示未收到
 `/motion_state`。验证：`ros2 topic info /robot_move_state -v`、
 `ros2 topic echo /motion_state --once`。
 
@@ -272,11 +276,11 @@ ros2 launch myworld_bringup entry.launch.py \
 （默认 false），确有需要时才开。
 
 `car_op_zones` 必须有状态源才会发框。launch 默认起一个持有
-`car_op_status_value`（ooii: 默认 11，空载静止）的 `car_op_status_sim`，所以启动后就有
-状态 7 的边界框。这个默认源带 `--yield-to-other-publishers`：
+`car_op_status_value`（ooii: 默认 1，空载正走）的 `car_op_status_sim`，所以启动后就有
+状态 1 的边界框。这个默认源带 `--yield-to-other-publishers`：
 
 - 窗口 4 再起状态源时，它检测到 `/robot_move_state` 有第二个发布者，自动暂停；
-- 窗口 4 退出后，它恢复发布默认状态 7（静止）。
+- 窗口 4 退出后，它恢复发布默认状态 1（正走）。
 
 所以“默认框 → 命令切换成别的状态框”仍是同一个状态话题在换值，不会两套框打架：
 
