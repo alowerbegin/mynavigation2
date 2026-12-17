@@ -432,8 +432,8 @@ def generate_launch_description():
     use_collision_monitor = LaunchConfiguration('use_collision_monitor', default='false')
     use_obstacle_status = LaunchConfiguration('use_obstacle_status', default='true')
     use_car_op_status_sim = LaunchConfiguration('use_car_op_status_sim', default='true')
-    # ooii: 新接口 RobotMoveState（uint8 九值 0–8）；默认 7 = 静止。
-    car_op_status_value = LaunchConfiguration('car_op_status_value', default='7')
+    # ooii: 新接口 RobotMoveState（uint8 九值 0–8）；默认 1 = 正走（设计态 1 空载正走）。
+    car_op_status_value = LaunchConfiguration('car_op_status_value', default='1')
     car_op_status_topic = LaunchConfiguration('car_op_status_topic', default='/robot_move_state')
     scan_topic = LaunchConfiguration('scan_topic', default='/c200_lidar_node/scan')
     zone_frame = LaunchConfiguration('zone_frame', default='base_link')
@@ -525,8 +525,8 @@ def generate_launch_description():
 
     declare_car_op_status_value_cmd = DeclareLaunchArgument(
         'car_op_status_value',
-        default_value='7',
-        description='ooii: default source robot_move_state 0-8 (7 = stationary)')
+        default_value='1',
+        description='ooii: default source robot_move_state 0-8 (1 = moving forward; 7 = stationary)')
 
     declare_car_op_status_topic_cmd = DeclareLaunchArgument(
         'car_op_status_topic',

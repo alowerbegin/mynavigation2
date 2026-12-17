@@ -111,9 +111,9 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--mode', choices=['cycle', 'hold', 'script'], default='cycle')
     parser.add_argument('--value', type=int,
-                        default=RobotMoveStateValue.STATIONARY,
+                        default=RobotMoveStateValue.MOVING_FORWARD,
                         help='ooii: --mode hold 时固定发布的 robot_move_state 0–8'
-                             '（默认 7 静止）')
+                             '（默认 1 正走；与三个 launch 入口的 car_op_status_value 一致）')
     parser.add_argument('--file', type=argparse.FileType('r', encoding='utf-8'),
                         help='--mode script 时的 CSV 路径')
     parser.add_argument('--hold', type=float, default=3.0,

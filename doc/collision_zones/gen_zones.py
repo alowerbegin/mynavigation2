@@ -21,7 +21,7 @@ OUT = os.path.dirname(os.path.abspath(__file__))
 # real：实车 footprint [[±0.6, ±0.4]]（1.2 × 0.8 m）；载货外廓取 max(货框, 车体)
 PROFILES = {
     "sim": dict(R_F=0.26, R_B=0.26, R_S=0.18, C_F=0.60, C_B=0.35, C_S=0.35),
-    "real": dict(R_F=0.60, R_B=0.60, R_S=0.40, C_F=0.60, C_B=0.60, C_S=0.40),
+    "real": dict(R_F=0.60, R_B=0.60, R_S=0.45, C_F=0.60, C_B=0.60, C_S=0.40),
 }
 
 # ---------------- 默认（仿真）尺寸 ----------------
@@ -85,7 +85,7 @@ def cl_tri(state, tier, lv):
     """矩形状态：行进向 / 反向 / 侧向 三个净空拼成 "0.30 / 0.15 / 0.10" """
     return " / ".join(cl(state, tier, lv, i) for i in range(3))
 
-# ---------------- 分层间隙律 ----------------
+# ---------------- 分dang间隙律 ----------------
 _dF = (0.0, 0.15, 0.30, 0.50)
 _dB = (0.0, 0.03, 0.06, 0.10)
 _dS = (0.0, 0.03, 0.06, 0.10)
@@ -121,6 +121,11 @@ def micro_layers(F0, B0, S0):
     l1 = (F0 + 0.20, B0 + 0.14, S0 + 0.12)
     return [(l3, l2, l1)]
 
+def static_layers():
+    """静止态：单档微小矩形。基准 = 当前档车体外缘 + (前 0.08 / 后 0.05 / 侧 0.05) 净空，
+    故 sim / real 两档共用同一份净空；无参调用，apply_profile 亦如此。"""
+    return micro_layers(R_F + 0.08, R_B + 0.05, R_S + 0.05)
+
 
 def circle_layers(R3, n=1):
     """n=1 单档; n>1 按档给不同基准半径"""
@@ -144,11 +149,13 @@ T_W3 = ("0.5–1.0", "1.0–2.0", "2.0–5.0")
 IDLE_F_L = rect_layers(0.56, 0.41, 0.28)
 CARGO_L = rect_layers(0.80, 0.35, 0.45)
 GRAB_L = micro_layers(0.38, 0.30, 0.22)
+STATIC_L = static_layers()
 
 # 净空数值串，供各状态 notes 引用（空载行走 / 载货行走 / 抓料 / 圆环）
 _I3v, _I2v, _I1v = (cl_rect(IDLE_F_L, 0, lv) for lv in range(3))
 _C3v, _C2v, _C1v = (cl_rect(CARGO_L, 0, lv, EDGE_CARGO) for lv in range(3))
 _G3v, _G1v = cl_rect(GRAB_L, 0, 0), cl_rect(GRAB_L, 0, 2)
+_S3v, _S2v, _S1v = (cl_rect(STATIC_L, 0, lv) for lv in range(3))   # 静止态净空
 
 
 def s3(vals):
@@ -158,6 +165,7 @@ def s3(vals):
 
 _I3s, _I2s, _I1s = s3(_I3v), s3(_I2v), s3(_I1v)
 _G3s = s3(_G3v)
+_S3s, _S2s, _S1s = s3(_S3v), s3(_S2v), s3(_S1v)
 _IK0, _IK3 = cl_rect(IDLE_F_L, 0, 0)[0], cl_rect(IDLE_F_L, 3, 0)[0]   # 空载行进向 L3 首/末档
 _CK0 = cl_rect(CARGO_L, 0, 0, EDGE_CARGO)[0]
 _SPIN = circle_layers((0.45, 0.55, 0.70), n=3)
@@ -222,15 +230,17 @@ STATES = [
              f"速度分档沿用主律：行进向 L3 净空由 {fmt(_CK0)} m（第 0 档）随速度放宽，"
              f"侧向、反向只加 0.03~0.04 m/档",
          ]),
-    dict(no=6, name="静止", key="stationary", dir=0, kind="circle", axis="—",
-         tiers=("固定",), layers=circle_layers(0.35), cargo=None,
+    dict(no=6, name="静止", key="stationary", dir=1, kind="rect", axis="—",
+         tiers=("固定",), layers=STATIC_L, cargo=None,
          notes=[
-             f"同心圆 R = 0.35 / 0.45 / 0.60 m，对应净空 {fmt(cl_circle(circle_layers(0.35), 0, 0))}"
-             f" / {fmt(cl_circle(circle_layers(0.35), 0, 1))} / {fmt(cl_circle(circle_layers(0.35), 0, 2))} m"
-             f"（半径 − 车体半对角线 {fmt(BODY_R)} m）",
-             f"L3 半径 0.35 m 只比车体半对角线 {fmt(BODY_R)} m 大 3 cm，净空因此仅 "
-             f"{fmt(cl_circle(circle_layers(0.35), 0, 0))} m",
-             "静止时车不动，误触发只发零速、代价极低，因此可以取到最小",
+             f"微小正走矩形，单档：L3 净空 {_S3s} → L2 {_S2s} → L1 {_S1s} m"
+             f"（行进向 / 反向 / 侧向，自车体外缘量起），与正走抓料框同一套收缩间隙",
+             "静止时车不动，误触发只发零速、代价极低，因此可以取到最小；"
+             f"前向留 {fmt(_S3v[0])} m、后/侧只留 {fmt(_S3v[1])} / {fmt(_S3v[2])} m",
+             f"用矩形而非同心圆：圆要给出前向 {fmt(_S3v[0])} m 净空就得取"
+             f" R = {fmt(R_F + _S3v[0])} m（≥ 车体半对角线 {fmt(BODY_R)} m），"
+             f"侧向被同时撑到 {fmt(R_F + _S3v[0])} m（净空 {fmt(R_F + _S3v[0] - R_S)} m）；"
+             f"矩形把侧向压在 {fmt(_S3v[2])} m，窄空间里不白占",
              "作用：防被外部移动物体/人员顶到，也防静止中被残留的微小指令带偏",
          ]),
     dict(no=7, name="原地旋转", key="spin_in_place", dir=0, kind="circle", axis="|w|  (rad/s)",
@@ -296,11 +306,11 @@ def apply_profile(name):
             st["layers"] = _BASE_STATE_LAYERS[st["no"]]
         _SPIN = _BASE_STATE_LAYERS[7]
     else:
-        idle = rect_layers(R_F + 0.30, R_B + 0.15, R_S + 0.10)
-        cargo = rect_layers(C_F + 0.20, C_B + 0.00, C_S + 0.10)
-        grab = micro_layers(R_F + 0.12, R_B + 0.04, R_S + 0.04)
-        static = circle_layers(BODY_R + 0.03)
-        spin = circle_layers((BODY_R + 0.13, BODY_R + 0.23, BODY_R + 0.38), n=3)
+        idle = rect_layers(R_F + 0.08, R_B + 0.10, R_S + 0.05)
+        cargo = rect_layers(C_F + 0.15, C_B + 0.02, C_S + 0.05)
+        grab = micro_layers(R_F + 0.08, R_B + 0.01, R_S + 0.04)
+        static = static_layers()
+        spin = circle_layers((BODY_R + 0.08, BODY_R + 0.23, BODY_R + 0.38), n=3)
         layers = {1: idle, 2: idle, 3: grab, 4: cargo, 5: cargo,
                   6: static, 7: spin,
                   8: kill_front(idle), 9: kill_rear(idle)}
