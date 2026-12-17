@@ -31,6 +31,7 @@ find_package(nav2_rotation_shim_controller REQUIRED)
 find_package(nav2_controller REQUIRED)
 find_package(nav2_smac_planner REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(ompl REQUIRED)
 
 # 协调器进程将按职责拆分的 navigator_* 文件链接在一起，共享同一 RegulatedNavigator 实例状态。
 add_executable(regulated_navigator_node
@@ -96,7 +97,6 @@ add_library(nav2_regulated_modules_autonomous_fixed_controller SHARED src/autono
 target_include_directories(nav2_regulated_modules_autonomous_fixed_controller PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(nav2_regulated_modules_autonomous_fixed_controller PUBLIC cxx_std_17)
 ament_target_dependencies(nav2_regulated_modules_autonomous_fixed_controller nav2_core nav2_controller nav2_costmap_2d nav2_util geometry_msgs nav_msgs std_msgs byd_custom_msgs rclcpp rclcpp_lifecycle pluginlib tf2 tf2_ros tf2_geometry_msgs)
-target_link_libraries(nav2_regulated_modules_autonomous_fixed_controller nav2_regulated_modules_fixed_path_controller)
 install(TARGETS nav2_regulated_modules_autonomous_fixed_controller LIBRARY DESTINATION lib)
 install(FILES include/nav2_regulated_modules/autonomous_fixed_controller.hpp DESTINATION include/nav2_regulated_modules)
 install(FILES include/nav2_regulated_modules/fixed_path_controller.hpp DESTINATION include/nav2_regulated_modules)
@@ -107,6 +107,7 @@ install(FILES include/nav2_regulated_modules/detail/tf_timing.hpp DESTINATION in
 install(FILES include/nav2_regulated_modules/detail/fixed_path_start_speed_guard.hpp DESTINATION include/nav2_regulated_modules/detail)
 install(FILES include/nav2_regulated_modules/detail/fixed_path_progress.hpp DESTINATION include/nav2_regulated_modules/detail)
 install(FILES include/nav2_regulated_modules/detail/autonomous_fixed_path.hpp DESTINATION include/nav2_regulated_modules/detail)
+install(FILES include/nav2_regulated_modules/detail/autonomous_cusp_normalizer.hpp DESTINATION include/nav2_regulated_modules/detail)
 install(FILES include/nav2_regulated_modules/detail/autonomous_fixed_localization.hpp DESTINATION include/nav2_regulated_modules/detail)
 install(FILES include/nav2_regulated_modules/detail/autonomous_fixed_terminal_review.hpp DESTINATION include/nav2_regulated_modules/detail)
 install(FILES include/nav2_regulated_modules/detail/autonomous_fixed_terminal_trim.hpp DESTINATION include/nav2_regulated_modules/detail)
@@ -121,9 +122,10 @@ pluginlib_export_plugin_description_file(nav2_core autonomous_fixed_planner_plug
 
 # 状态格包装插件：复用一次 SmacLattice 搜索后校正格心与末位航向。
 add_library(nav2_regulated_modules_autonomous_lattice_planner SHARED src/autonomous_lattice_planner.cpp)
-target_include_directories(nav2_regulated_modules_autonomous_lattice_planner PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_include_directories(nav2_regulated_modules_autonomous_lattice_planner PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> ${OMPL_INCLUDE_DIRS})
 target_compile_features(nav2_regulated_modules_autonomous_lattice_planner PUBLIC cxx_std_17)
 ament_target_dependencies(nav2_regulated_modules_autonomous_lattice_planner nav2_smac_planner nav2_core nav2_costmap_2d nav2_util geometry_msgs nav_msgs rclcpp rclcpp_lifecycle pluginlib tf2 tf2_ros tf2_geometry_msgs)
+target_link_libraries(nav2_regulated_modules_autonomous_lattice_planner ${OMPL_LIBRARIES})
 install(TARGETS nav2_regulated_modules_autonomous_lattice_planner LIBRARY DESTINATION lib)
 pluginlib_export_plugin_description_file(nav2_core autonomous_lattice_planner_plugin.xml)
 

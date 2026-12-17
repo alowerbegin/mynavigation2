@@ -1,12 +1,23 @@
-// 实现冻结路径控制包装器，包括暂停恢复、障碍检查、分段切换和终点复核。路径跟踪委托给内嵌 FixedPathController。
+// 实现半自主冻结路径控制器：内联跟踪核心，叠加分段/换向、暂停恢复、障碍检查与终点复核。
+// 与 fixed_path 模式的 FixedPathController 完全独立，不共享实现。
 #include "nav2_regulated_modules/autonomous_fixed_controller.hpp"
 #include "nav2_regulated_modules/detail/autonomous_navigation.hpp"
+#include "nav2_regulated_modules/detail/braking_margin.hpp"
+#include "nav2_regulated_modules/detail/fixed_path_progress.hpp"
+#include "nav2_regulated_modules/detail/terminal_lookahead.hpp"
+#include "nav2_regulated_modules/detail/terminal_position.hpp"
 #include "nav2_core/exceptions.hpp"
 #include "nav2_costmap_2d/costmap_filters/filter_values.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
-#include <sstream>
+#include "spdlog_wrapper.hpp"
+#include "tf2/utils.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
+#include <limits>
+#include <sstream>
 
 namespace nav2_regulated_modules
 {
@@ -19,8 +30,6 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   }
   tf_ = tf;
   costmap_ = costmap;
-  tracker_.configure(parent, name + ".tracker", tf, costmap);
-  tracker_.limitNearestSearch(0.5);
   const auto parameter = [&](const std::string & key, const double value)
   {
     nav2_util::declare_parameter_if_not_declared(node_, name + "." + key, rclcpp::ParameterValue(value));
@@ -49,7 +58,76 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
     throw std::invalid_argument("Autonomous fixed trim exceeds bounded speed, distance, attempts or review limits");
   }
   trim_limits_.max_attempts = static_cast<unsigned int>(attempts);
-  base_linear_speed_ = node_->get_parameter(name + ".tracker.desired_linear_vel").as_double();
+  // 跟踪核心参数：沿用 tracker. 前缀，与原 launch 的 tracker 字典一致。
+  const auto track = [&](const std::string & key, const double value)
+  {
+    nav2_util::declare_parameter_if_not_declared(node_, name + ".tracker." + key, rclcpp::ParameterValue(value));
+    return node_->get_parameter(name + ".tracker." + key).as_double();
+  };
+  const auto track_bool = [&](const std::string & key, const bool value)
+  {
+    nav2_util::declare_parameter_if_not_declared(node_, name + ".tracker." + key, rclcpp::ParameterValue(value));
+    return node_->get_parameter(name + ".tracker." + key).as_bool();
+  };
+  const auto track_int = [&](const std::string & key, const int value)
+  {
+    nav2_util::declare_parameter_if_not_declared(node_, name + ".tracker." + key, rclcpp::ParameterValue(value));
+    return node_->get_parameter(name + ".tracker." + key).as_int();
+  };
+  base_linear_speed_ = track("desired_linear_vel", 1.5);
+  speed_limit_ = base_linear_speed_;
+  lookahead_dist_ = track("lookahead_dist", 0.45);
+  min_lookahead_dist_ = track("min_lookahead_dist", 0.25);
+  max_lookahead_dist_ = track("max_lookahead_dist", 0.75);
+  lookahead_time_ = track("lookahead_time", 1.5);
+  start_position_tolerance_ = track("start_position_tolerance", 1.20);
+  direct_tracking_lateral_tolerance_ = track("direct_tracking_lateral_tolerance", 0.20);
+  start_offset_speed_limit_ = track("start_offset_speed_limit", 0.30);
+  start_speed_limit_distance_ = track("start_speed_limit_distance", 0.50);
+  start_speed_release_yaw_tolerance_ = track("start_speed_release_yaw_tolerance", 0.3490658503988659);
+  start_speed_release_stable_cycles_ = track_int("start_speed_release_stable_cycles", 10);
+  direct_tracking_max_yaw_error_ = track("direct_tracking_max_yaw_error", 0.2617993877991494);
+  initial_yaw_tolerance_ = track("initial_yaw_tolerance", 0.05235987755982989);
+  rotate_to_heading_angular_vel_ = track("rotate_to_heading_angular_vel", 0.4);
+  tracking_angular_vel_limit_ = track("tracking_angular_vel_limit", rotate_to_heading_angular_vel_);
+  tracking_max_angular_accel_ = track("max_angular_accel", 0.8);
+  rotate_to_heading_kp_ = track("rotate_to_heading_kp", 1.5);
+  min_approach_linear_velocity_ = track("min_approach_linear_velocity", 0.005);
+  approach_velocity_scaling_dist_ = track("approach_velocity_scaling_dist", 0.8);
+  goal_linear_deceleration_ = track("goal_linear_deceleration", 0.25);
+  goal_final_approach_velocity_ = track("goal_final_approach_velocity", 0.01);
+  goal_stop_entry_tolerance_ = track("goal_stop_entry_tolerance", 0.0);
+  terminal_convergence_enabled_ = track_bool("terminal_convergence_enabled", true);
+  goal_braking_reaction_time_ = track("goal_braking_reaction_time", 0.1);
+  goal_braking_distance_margin_ = track("goal_braking_distance_margin", 0.1);
+  dynamic_goal_braking_margin_enabled_ = track_bool("dynamic_goal_braking_margin_enabled", true);
+  goal_braking_min_distance_margin_ = track("goal_braking_min_distance_margin", 0.03);
+  goal_braking_margin_transition_speed_ = track("goal_braking_margin_transition_speed", 0.3);
+  goal_terminal_lookahead_dist_ = track("goal_terminal_lookahead_dist", 0.2);
+  goal_terminal_lookahead_reference_speed_ = track("goal_terminal_lookahead_reference_speed", 0.75);
+  goal_terminal_lookahead_speed_gain_ = track("goal_terminal_lookahead_speed_gain", 0.1);
+  goal_terminal_lookahead_min_dist_ = track("goal_terminal_lookahead_min_dist", 0.15);
+  goal_terminal_lookahead_max_dist_ = track("goal_terminal_lookahead_max_dist", 0.25);
+  alignment_stable_cycles_ = track_int("alignment_stable_cycles", 1);
+  transform_tolerance_ = track("transform_tolerance", 0.2);
+  if (!std::isfinite(base_linear_speed_) || base_linear_speed_ <= 0.0 ||
+    lookahead_dist_ <= 0.0 || min_lookahead_dist_ <= 0.0 || max_lookahead_dist_ < min_lookahead_dist_ ||
+    !std::isfinite(tracking_angular_vel_limit_) || tracking_angular_vel_limit_ <= 0.0 ||
+    !std::isfinite(tracking_max_angular_accel_) || tracking_max_angular_accel_ <= 0.0 ||
+    !std::isfinite(goal_linear_deceleration_) || goal_linear_deceleration_ <= 0.0 ||
+    !std::isfinite(goal_final_approach_velocity_) || goal_final_approach_velocity_ < 0.0 ||
+    !std::isfinite(goal_stop_entry_tolerance_) || goal_stop_entry_tolerance_ < 0.0 ||
+    !std::isfinite(goal_terminal_lookahead_dist_) || goal_terminal_lookahead_min_dist_ <= 0.0 ||
+    goal_terminal_lookahead_max_dist_ < goal_terminal_lookahead_min_dist_ ||
+    goal_terminal_lookahead_dist_ < goal_terminal_lookahead_min_dist_ ||
+    goal_terminal_lookahead_dist_ > goal_terminal_lookahead_max_dist_ ||
+    min_approach_linear_velocity_ <= 0.0 || min_approach_linear_velocity_ > base_linear_speed_ ||
+    !std::isfinite(start_offset_speed_limit_) || start_offset_speed_limit_ <= 0.0 ||
+    !std::isfinite(start_speed_limit_distance_) || start_speed_limit_distance_ <= 0.0 ||
+    start_speed_release_stable_cycles_ < 1)
+  {
+    throw std::invalid_argument("Autonomous fixed tracker parameters are invalid");
+  }
   trim_speed_limit_ = std::min(base_linear_speed_, trim_limits_.max_speed);
   if (terminal_review_timeout_ <= settle_duration_)
   {
@@ -76,6 +154,14 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   rotation_distance_ = node_->get_parameter(name + ".rotation_distance").as_double();
   nav2_util::declare_parameter_if_not_declared(node_, name + ".rotation_position_tolerance", rclcpp::ParameterValue(0.0));
   rotation_position_tolerance_ = node_->get_parameter(name + ".rotation_position_tolerance").as_double();
+  // 换向链路：换向点捕获半径、实测过零速度门限与前一段的换向减速度。
+  reversal_capture_radius_ = parameter("reversal_capture_radius", 0.01);
+  reversal_cross_speed_ = parameter("reversal_cross_speed", 0.03);
+  // 旋转段到位门限：航向误差、残余角速度和位置捕获半径三项同时满足才交接。
+  rotation_gate_yaw_ = parameter("rotation_gate_yaw", 0.0349065850398866);
+  rotation_gate_rate_ = parameter("rotation_gate_rate", 0.05);
+  rotation_timeout_ = parameter("rotation_timeout", 8.0);
+  rotation_capture_radius_ = parameter("rotation_capture_radius", 0.01);
   if (resume_stable_duration_ >= short_pause_timeout_)
   {
     throw std::invalid_argument("Autonomous fixed resume stability must fit inside the short pause window");
@@ -85,6 +171,7 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
     throw std::invalid_argument("Autonomous fixed tracking localization timeout must cover the strict timeout");
   }
   period_ = 1.0 / node_->get_parameter("controller_frequency").as_double();
+  control_duration_ = period_;  // 跟踪核心与包装器共用同一控制周期
   collision_ = std::make_unique<nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *>>(costmap_->getCostmap());
   status_pub_ = node_->create_publisher<std_msgs::msg::String>("autonomous_fixed/execution_status", rclcpp::QoS(10));
   // Controller Server 在加载插件后才构造 OdomSubscriber，故在这里先声明同一参数。
@@ -118,7 +205,6 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
 
 void AutonomousFixedPathController::activate()
 {
-  tracker_.activate();
 }
 
 void AutonomousFixedPathController::deactivate()
@@ -130,12 +216,17 @@ void AutonomousFixedPathController::deactivate()
   localization_pause_.reset();
   last_localized_pose_.reset();
   resume_ramp_active_ = false;
-  tracker_.deactivate();
+  rotation_leg_active_ = false;
+  rotation_leg_since_ = -1.0;
+  rotation_budget_ = 0.0;
+  rotation_log_time_ = -1.0;
+  handover_wait_since_ = -1.0;
+  phase_ = Phase::STOPPED;
+  track_stop_latched_ = false;
 }
 
 void AutonomousFixedPathController::cleanup()
 {
-  tracker_.cleanup();
   odom_sub_.reset();
   status_pub_.reset();
   collision_.reset();
@@ -148,19 +239,55 @@ void AutonomousFixedPathController::setPlan(const nav_msgs::msg::Path & path)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto segments = detail::splitFixedPath(path, rotation_distance_);
-  if (segments.size() != 1)
+  // 一次派发允许 1~4 段：单段、反方向平移对、[平移][旋转][平移]、[平移][平移][旋转][平移]
+  // 等连续序列；旋转段最多一个且不能是末段（末段旋转仍按单段纯旋转处理）。
+  const std::size_t rotations = static_cast<std::size_t>(std::count_if(
+      segments.begin(), segments.end(), [](const detail::FixedSegment & segment) {return segment.rotation;}));
+  const bool single = segments.size() == 1;
+  const bool sequence_ok = segments.size() >= 2 && segments.size() <= 4 && rotations <= 1 && !segments.back().rotation;
+  if (!single && !sequence_ok)
   {
-    throw nav2_core::PlannerException("Autonomous fixed controller requires one direction segment");
+    throw nav2_core::PlannerException(
+            "Autonomous fixed controller requires one segment or a contiguous sequence of at most four segments with one inner rotation");
   }
   path_ = path;
   cursor_ = 0;
-  rotation_only_ = segments.front().rotation;
-  trim_direction_ = segments.front().direction;
+  legs_.clear();
+  leg_kinds_.clear();
+  leg_directions_.clear();
+  leg_ = 0;
+  rotation_leg_active_ = false;
+  rotation_leg_since_ = -1.0;
+  rotation_budget_ = 0.0;
+  rotation_log_time_ = -1.0;
+  handover_wait_since_ = -1.0;
+  rotation_only_ = single && segments.front().rotation;
+  for (const auto & segment : segments)
+  {
+    nav_msgs::msg::Path leg;
+    leg.header = path.header;
+    leg.poses.assign(path.poses.begin() + segment.first, path.poses.begin() + segment.last + 1);
+    legs_.push_back(std::move(leg));
+    leg_kinds_.push_back(segment.rotation ? LegKind::ROTATION : LegKind::TRANSLATION);
+    leg_directions_.push_back(segment.direction);
+  }
   if (!rotation_only_)
   {
-    tracker_.setPlan(path);
+    if (leg_kinds_.front() == LegKind::ROTATION)
+    {
+      // 序列以旋转开头：先原地转到目标朝向，再交给后续平移段。
+      rotation_leg_active_ = true;
+      trim_direction_ = leg_directions_.back();
+      status("ROTATING");
+    }
+    else
+    {
+      // 链条第一段是穿越段性质：段末不锁停，按换向减速度直接降到捕获半径。
+      trim_direction_ = leg_directions_.front();
+      loadTrackPath(legs_.front(), false);
+    }
   }
-  tracker_loaded_ = !rotation_only_;
+  tracker_loaded_ = !rotation_only_ && leg_kinds_.front() == LegKind::TRANSLATION;
   terminal_ = rotation_only_;
   ready_ = false;
   terminal_review_.reset();
@@ -193,18 +320,28 @@ void AutonomousFixedPathController::setPlan(const nav_msgs::msg::Path & path)
   last_phase_.clear();
   terminal_log_phase_.clear();
   terminal_log_time_ = -1.0;
-  status("TRACKING");
+  // 以旋转开头的序列首拍就是原地转向，状态不能报成 TRACKING。
+  status(rotation_leg_active_ ? "ROTATING" : "TRACKING");
 }
 
 void AutonomousFixedPathController::setSpeedLimit(const double & speed, const bool & percentage)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  tracker_.setSpeedLimit(speed, percentage);
-  if (std::isfinite(speed) && speed >= 0.0)
+  // 与跟踪核心一致：无限速哨兵恢复基础速度，非有限或被拒绝的负值忽略。
+  if (speed == nav2_costmap_2d::NO_SPEED_LIMIT)
   {
-    const double limit = speed == nav2_costmap_2d::NO_SPEED_LIMIT ? base_linear_speed_ : percentage ? base_linear_speed_ * std::clamp(speed / 100.0, 0.0, 1.0) : speed;
-    trim_speed_limit_ = std::min(base_linear_speed_, std::min(trim_limits_.max_speed, limit));
+    speed_limit_ = base_linear_speed_;
   }
+  else if (std::isfinite(speed) && speed >= 0.0)
+  {
+    const double limit = percentage ? base_linear_speed_ * std::clamp(speed / 100.0, 0.0, 1.0) : speed;
+    speed_limit_ = std::min(base_linear_speed_, limit);
+  }
+  else
+  {
+    return;
+  }
+  trim_speed_limit_ = std::min(base_linear_speed_, std::min(trim_limits_.max_speed, speed_limit_));
 }
 
 bool AutonomousFixedPathController::isTerminalStopLatched()
@@ -285,7 +422,7 @@ bool AutonomousFixedPathController::pauseForLocalization(const bool valid, const
       detail::FixedSegment segment;
       segment.last = path_.poses.size() - 1;
       const auto nearest = detail::advanceFixedCursor(path_, segment, cursor_, pose);
-      if (stamp < last_localized_stamp_ || (localization_fresh_since_ && stamp < localization_latest_stamp_) || (!rotation_only_ && measured.linear.x * trim_direction_ < -0.01) || detail::fixedDistance(pose, *last_localized_pose_) > base_linear_speed_ * elapsed + 0.05 || std::abs(detail::fixedAngle(tf2::getYaw(pose.pose.orientation) - tf2::getYaw(last_localized_pose_->pose.orientation))) > max_angular_ * elapsed + 0.1 || detail::fixedDistance(pose, path_.poses[nearest]) > resume_distance_)
+      if (stamp < last_localized_stamp_ || (localization_fresh_since_ && stamp < localization_latest_stamp_) || (!rotation_only_ && !rotation_leg_active_ && measured.linear.x * trim_direction_ < -0.01) || detail::fixedDistance(pose, *last_localized_pose_) > base_linear_speed_ * elapsed + 0.05 || std::abs(detail::fixedAngle(tf2::getYaw(pose.pose.orientation) - tf2::getYaw(last_localized_pose_->pose.orientation))) > max_angular_ * elapsed + 0.1 || detail::fixedDistance(pose, path_.poses[nearest]) > resume_distance_)
       {
         localization_hard_wait_ = true;
         localization_hard_reason_ = "RESUME_POSE_DISCONTINUITY";
@@ -629,11 +766,184 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
   cursor_ = detail::advanceFixedCursor(path_, segments, cursor_, robot, std::max(0.10, std::abs(measured.linear.x) * period_ * 3.0 + 0.05));
   if (!terminal_ && tracker_loaded_)
   {
-    command = tracker_.computeVelocityCommands(pose, velocity, checker);
-    terminal_ = tracker_.isTerminalStopLatched();
+    // 段间交接：到达当前段末捕获半径且实测线速度过零后切换下一段。
+    // 下一段是平移则直接翻转方向继续加速；下一段是旋转则停住后原地转到目标朝向。
+    // 全程不做停稳计时、不做位置／朝向复核、也不重新启用起步限速。
+    // 判据同时看欧氏距离与沿路径剩余弧长：路径点间距大于捕获半径时，最近点可能已经
+    // 落在换向点上（弧长剩余为 0）而欧氏距离仍在门限外，只看欧氏距离会永远停住。
+    const double cusp_euclid = detail::fixedDistance(robot, legs_[leg_].poses.back());
+    double cusp_arc = cusp_euclid;
+    if (track_path_.poses.size() >= 2)
+    {
+      try
+      {
+        cusp_arc = remainingDistance(nearest_index_, robot);
+      }
+      catch (const nav2_core::PlannerException &)
+      {
+        cusp_arc = cusp_euclid;
+      }
+    }
+    const bool next_rotation =
+      leg_ + 1 < legs_.size() && leg_kinds_[leg_ + 1] == LegKind::ROTATION;
+    // 换向点必须按欧氏位置捕获；弧长最近点可能已到段末，但车仍停在数厘米外。
+    const bool cusp_captured = next_rotation ?
+      cusp_euclid <= rotation_capture_radius_ :
+      cusp_euclid <= reversal_capture_radius_;
+    const bool crossing_stopped = std::abs(velocity.linear.x) <= reversal_cross_speed_;
+    // 推进到下一段：旋转段转入原地转向，平移段直接装载并继续加速。
+    const auto advance_leg = [this, &velocity](const double cusp_distance, const char * cause)
+      {
+        ++leg_;
+        if (leg_kinds_[leg_] == LegKind::ROTATION)
+        {
+          // 旋转段从零线速度开始，保留起步保护与已锁定的起点策略，供后续平移段直接加速。
+          rotation_leg_active_ = true;
+          rotation_leg_since_ = -1.0;
+          tracker_loaded_ = false;
+          status("ROTATING");
+        }
+        else
+        {
+          trim_direction_ = leg_directions_[leg_];
+          loadTrackPath(legs_[leg_], true);
+          status("REVERSING");
+        }
+        RCLCPP_INFO(node_->get_logger(),
+          "Autonomous fixed leg handover: leg=%zu rotation=%d cusp_distance=%.4f v=%.4f cause=%s",
+          leg_, leg_kinds_[leg_] == LegKind::ROTATION ? 1 : 0, cusp_distance, velocity.linear.x, cause);
+      };
+    if (leg_ + 1 < legs_.size() && crossing_stopped && cusp_captured)
+    {
+      handover_wait_since_ = -1.0;
+      advance_leg(cusp_euclid, "captured");
+    }
+    else if (leg_ + 1 < legs_.size() && crossing_stopped)
+    {
+      // 已停住但没进捕获半径：计时兜底，避免"不动、不失败"的静默卡死。
+      if (handover_wait_since_ < 0.0)
+      {
+        handover_wait_since_ = time;
+      }
+      const double waited = time - handover_wait_since_;
+      const bool near_cusp = cusp_euclid <= reversal_capture_radius_ + 0.02;
+      if (waited >= 1.0 && near_cusp)
+      {
+        // 已在容差附近停住，说明是路径离散化把车留在门限外，直接交接。
+        handover_wait_since_ = -1.0;
+        advance_leg(cusp_euclid, "forced_near_cusp");
+      }
+      else if (waited >= 3.0)
+      {
+        status("FAILED");
+        RCLCPP_ERROR(node_->get_logger(),
+          "Autonomous fixed cusp handover stalled: leg=%zu euclid=%.4f arc=%.4f v=%.4f waited=%.1fs",
+          leg_, cusp_euclid, cusp_arc, velocity.linear.x, waited);
+        throw nav2_core::PlannerException(
+                "Autonomous fixed cusp handover stalled: robot is stopped but the cusp is not captured");
+      }
+      else if (waited >= 0.5)
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+          "Autonomous fixed cusp handover waiting: leg=%zu euclid=%.4f arc=%.4f v=%.4f",
+          leg_, cusp_euclid, cusp_arc, velocity.linear.x);
+      }
+    }
+    else
+    {
+      handover_wait_since_ = -1.0;
+    }
+    if (tracker_loaded_)
+    {
+      command = trackCommand(robot, velocity, tolerance, stopped);
+      terminal_ = leg_ + 1 == legs_.size() && track_stop_latched_;
+    }
+  }
+  // 独立判断而不是 else-if：交接当拍就能输出旋转指令，不必多等一个控制周期。
+  if (!terminal_ && !tracker_loaded_ && rotation_leg_active_)
+  {
+    // 旋转段：原地转到目标朝向，线速度保持零；到位后直接交接给平移段，不进入停稳计时。
+    const double target_yaw = tf2::getYaw(legs_[leg_].poses.back().pose.orientation);
+    const double heading_error = detail::fixedAngle(target_yaw - tf2::getYaw(robot.pose.orientation));
+    const double cusp_distance = detail::fixedDistance(robot, legs_[leg_].poses.front());
+    if (rotation_leg_since_ < 0.0)
+    {
+      rotation_leg_since_ = time;
+      rotation_log_time_ = -1.0;
+      rotation_start_yaw_ = tf2::getYaw(robot.pose.orientation);
+      rotation_required_ = heading_error;
+      // 预算按所需转角和角速度上限推导；固定 8 s 会把 180° 这类大角度旋转直接判死。
+      rotation_budget_ = std::max(rotation_timeout_, 2.0 * std::abs(heading_error) / std::max(max_angular_, 0.1) + 3.0);
+      RCLCPP_INFO(node_->get_logger(),
+        "Autonomous fixed rotation start: leg=%zu required=%.3frad budget=%.1fs capture=%.3fm", leg_,
+        heading_error, rotation_budget_, cusp_distance);
+    }
+    // 已经下达角速度但航向两秒内几乎不动，说明指令没有落到轮上，直接报卡死而不是等超时。
+    const double rotated = std::abs(detail::fixedAngle(tf2::getYaw(robot.pose.orientation) - rotation_start_yaw_));
+    if (time - rotation_leg_since_ > 2.0 && rotated < 0.05 && std::abs(rotation_required_) > 0.1)
+    {
+      status("FAILED");
+      RCLCPP_ERROR(node_->get_logger(),
+        "Autonomous fixed rotation stalled: leg=%zu rotated=%.3frad required=%.3frad w=%.3frad/s",
+        leg_, rotated, rotation_required_, measured.angular.z);
+      throw nav2_core::PlannerException(
+              "Autonomous fixed rotation stalled: angular command issued but the heading never changed");
+    }
+    const bool heading_ok = std::abs(heading_error) <= rotation_gate_yaw_;
+    const bool rate_ok = std::abs(measured.angular.z) <= rotation_gate_rate_;
+    const bool position_ok = cusp_distance <= rotation_capture_radius_ + 0.02;
+    if (heading_ok && rate_ok && !position_ok)
+    {
+      // 原地旋转无法修正位置误差，继续转会一直转到超时，直接给出可读原因。
+      status("FAILED");
+      throw nav2_core::PlannerException(
+              "Autonomous fixed rotation cannot finish: position " + std::to_string(cusp_distance) +
+              " m exceeds capture radius; heading is already aligned");
+    }
+    if (time - rotation_leg_since_ > rotation_budget_)
+    {
+      status("FAILED");
+      RCLCPP_ERROR(node_->get_logger(),
+        "Autonomous fixed rotation timeout: leg=%zu err=%.3frad w=%.3frad/s capture=%.3fm elapsed=%.1fs budget=%.1fs",
+        leg_, heading_error, measured.angular.z, cusp_distance, time - rotation_leg_since_, rotation_budget_);
+      throw nav2_core::PlannerException("Autonomous fixed rotation leg exceeded its timeout");
+    }
+    // 限频记录门限三项，便于区分"角度没到"和"角速度未归零"。
+    if (rotation_log_time_ < 0.0 || time - rotation_log_time_ >= 1.0)
+    {
+      rotation_log_time_ = time;
+      RCLCPP_INFO(node_->get_logger(),
+        "Autonomous fixed rotation progress: leg=%zu err=%.3frad w=%.3frad/s capture=%.3fm elapsed=%.1fs",
+        leg_, heading_error, measured.angular.z, cusp_distance, time - rotation_leg_since_);
+    }
+    command.twist = geometry_msgs::msg::Twist();
+    command.header.frame_id = costmap_->getBaseFrameID();
+    command.header.stamp = node_->now();
+    // 加速前的航向门限：航向、残余角速度、位置三项同时满足，避免带着角度误差起步。
+    const bool aligned = heading_ok && rate_ok && position_ok;
+    if (aligned && leg_ + 1 < legs_.size())
+    {
+      ++leg_;
+      rotation_leg_active_ = false;
+      trim_direction_ = leg_directions_[leg_];
+      loadTrackPath(legs_[leg_], true);
+      tracker_loaded_ = true;
+      RCLCPP_INFO(node_->get_logger(),
+        "Autonomous fixed rotation handover: leg=%zu heading_error=%.4f cusp_distance=%.4f",
+        leg_, heading_error, cusp_distance);
+      command = trackCommand(robot, velocity, tolerance, stopped);
+      terminal_ = leg_ + 1 == legs_.size() && track_stop_latched_;
+    }
+    else
+    {
+      command.twist.angular.z = detail::autonomousHeadingCommand(
+        heading_error, measured.angular.z, max_angular_, max_accel_, period_, rotation_gate_yaw_ * 0.5);
+      status("ROTATING");
+    }
   }
   const bool stable_terminal_candidate = terminal_ && !cusp_segment && !rotation_only_ &&
-    !trim_.active && !blocked_ && stationary && xy <= 0.030 && tf_age <= localization_timeout_;
+    !trim_.active && !blocked_ && stationary && xy <= position_tolerance &&
+    std::abs(yaw) <= yaw_tolerance && tf_age <= localization_timeout_;
   if (!stable_terminal_candidate)
   {
     stable_terminal_pose_.reset();
@@ -763,7 +1073,7 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
     }
     status("WAIT_OBSTACLE");
   }
-  else if (!terminal_)
+  else if (!terminal_ && !rotation_leg_active_)
   {
     status("TRACKING");
   }
@@ -774,6 +1084,420 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
   }
   return command;
 }
+
+// ===== 跟踪核心：仅服务本插件，与 fixed_path 模式的 FixedPathController 无共享实现 =====
+
+// 装载一段跟踪路径。preserve_start 为真时是换向后的续段：保留起步保护与已锁定的起点策略，
+// 直接进入路径跟踪，不再原地对准，也不重新启用起步限速。
+void AutonomousFixedPathController::loadTrackPath(const nav_msgs::msg::Path & path, const bool preserve_start)
+{
+  if (path.poses.size() < 2 || path.header.frame_id.empty())
+  {
+    throw nav2_core::PlannerException("Fixed path requires a frame and at least two poses");
+  }
+  std::size_t tangent_index = 1;
+  while (tangent_index < path.poses.size() && detail::fixedDistance(path.poses.front(), path.poses[tangent_index]) <= 1e-6)
+  {
+    ++tangent_index;
+  }
+  if (tangent_index >= path.poses.size())
+  {
+    throw nav2_core::PlannerException("Fixed path has no valid tangent");
+  }
+  std::size_t goal_tangent_index = path.poses.size() - 2;
+  while (goal_tangent_index > 0 && detail::fixedDistance(path.poses[goal_tangent_index], path.poses.back()) <= 1e-6)
+  {
+    --goal_tangent_index;
+  }
+  if (detail::fixedDistance(path.poses[goal_tangent_index], path.poses.back()) <= 1e-6)
+  {
+    throw nav2_core::PlannerException("Fixed path has no valid goal tangent");
+  }
+  const double start_motion_yaw = std::atan2(
+    path.poses[tangent_index].pose.position.y - path.poses.front().pose.position.y,
+    path.poses[tangent_index].pose.position.x - path.poses.front().pose.position.x);
+  const double goal_tangent_x = path.poses.back().pose.position.x - path.poses[goal_tangent_index].pose.position.x;
+  const double goal_tangent_y = path.poses.back().pose.position.y - path.poses[goal_tangent_index].pose.position.y;
+  const double goal_tangent_length = std::hypot(goal_tangent_x, goal_tangent_y);
+  const double goal_path_yaw = std::atan2(goal_tangent_y, goal_tangent_x);
+  const double direction_cosine = std::cos(detail::fixedAngle(tf2::getYaw(path.poses.front().pose.orientation) - start_motion_yaw));
+  if (!std::isfinite(direction_cosine) || std::abs(direction_cosine) < 0.5)
+  {
+    throw nav2_core::PlannerException("Fixed path orientation does not encode a clear direction");
+  }
+  track_path_ = path;
+  start_path_points_.clear();
+  start_path_points_.reserve(path.poses.size());
+  for (const auto & path_pose : path.poses)
+  {
+    start_path_points_.emplace_back(path_pose.pose.position.x, path_pose.pose.position.y);
+  }
+  if (!preserve_start)
+  {
+    start_speed_guard_.reset();
+    start_speed_prebraking_ = true;
+  }
+  nearest_index_ = 0;
+  goal_tangent_index_ = goal_tangent_index;
+  direction_sign_ = direction_cosine > 0.0 ? 1 : -1;
+  start_path_yaw_ = detail::fixedAngle(tf2::getYaw(path.poses.front().pose.orientation) + (direction_sign_ < 0 ? M_PI : 0.0));
+  goal_path_yaw_ = goal_path_yaw;
+  terminal_tangent_x_ = goal_tangent_x / goal_tangent_length;
+  terminal_tangent_y_ = goal_tangent_y / goal_tangent_length;
+  stable_cycles_ = 0;
+  goal_braking_active_ = false;
+  track_stop_latched_ = false;
+  track_position_accurate_ = false;
+  terminal_tracking_yaw_error_ = 0.0;
+  last_braking_command_magnitude_ = 0.0;
+  last_braking_update_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  if (preserve_start)
+  {
+    // 续段：换向点两侧车头朝向相同，不需要重新对准，也不重新启用起步限速。
+    start_speed_prebraking_ = false;
+    start_strategy_evaluated_ = true;
+    direct_start_tracking_ = true;
+    phase_ = Phase::TRACK_PATH;
+  }
+  else
+  {
+    start_strategy_evaluated_ = false;
+    direct_start_tracking_ = false;
+    phase_ = Phase::ALIGN_START;
+  }
+  LOG_INFO("固定路径跟踪段已装载，frame={}，路径点数={}，方向={}，起点切线={:.6f}rad，终点切线={:.6f}rad，续段={}", track_path_.header.frame_id, track_path_.poses.size(), direction_sign_ > 0 ? "forward" : "backward", start_path_yaw_, goal_path_yaw_, preserve_start ? 1 : 0);
+}
+
+// 按当前跟踪段生成速度命令。robot 已变换到路径坐标系，容差由调用方读取。
+// 换向链路的前一段是穿越段：段末是换向点而非终点，不锁停，用换向减速度降到捕获半径。
+geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
+  const geometry_msgs::msg::PoseStamped & robot, const geometry_msgs::msg::Twist & measured,
+  const geometry_msgs::msg::Pose & pose_tolerance, const geometry_msgs::msg::Twist & velocity_tolerance)
+{
+  if (track_path_.poses.size() < 2)
+  {
+    throw nav2_core::PlannerException("Fixed path controller has no valid plan");
+  }
+  // 每段按最终点跟踪：直接行驶到终点容差内停车。
+  const double goal_xy_tolerance = pose_tolerance.position.x;
+  const double linear_stopped_velocity = velocity_tolerance.linear.x;
+  const double angular_stopped_velocity = velocity_tolerance.angular.z;
+  if (goal_stop_entry_tolerance_ > goal_xy_tolerance)
+  {
+    throw nav2_core::PlannerException("Autonomous fixed stop entry tolerance exceeds goal tolerance");
+  }
+  const double stop_tolerance = goal_stop_entry_tolerance_ > 0.0 ? goal_stop_entry_tolerance_ : goal_xy_tolerance;
+  if (!std::isfinite(goal_xy_tolerance) || !std::isfinite(linear_stopped_velocity) ||
+    !std::isfinite(angular_stopped_velocity) || goal_xy_tolerance <= 0.0 ||
+    linear_stopped_velocity < 0.0 || angular_stopped_velocity < 0.0)
+  {
+    throw nav2_core::PlannerException("Autonomous fixed requires valid position and stopped-velocity tolerances");
+  }
+  if (!std::isfinite(stop_tolerance) || stop_tolerance <= 0.0 ||
+    !std::isfinite(goal_linear_deceleration_) || goal_linear_deceleration_ <= 0.0)
+  {
+    throw nav2_core::PlannerException("Autonomous fixed stop tolerance or deceleration is invalid");
+  }
+  const double start_distance = detail::fixedDistance(robot, track_path_.poses.front());
+  // 移动中接收新路径时先平滑减速，不把减速和原地转向计入保护距离。
+  if (start_speed_prebraking_)
+  {
+    if (detail::requiresStartPrebraking(measured.linear.x, std::min(start_offset_speed_limit_, speed_limit_)))
+    {
+      return zeroCommand();
+    }
+    start_speed_prebraking_ = false;
+  }
+  if (phase_ == Phase::ALIGN_START)
+  {
+    if (start_distance > start_position_tolerance_)
+    {
+      throw nav2_core::PlannerException("Robot is outside fixed path start position tolerance");
+    }
+    const double vehicle_motion_yaw = detail::fixedAngle(tf2::getYaw(robot.pose.orientation) + (direction_sign_ < 0 ? M_PI : 0.0));
+    const double yaw_error = detail::fixedAngle(start_path_yaw_ - vehicle_motion_yaw);
+    const double start_delta_x = robot.pose.position.x - track_path_.poses.front().pose.position.x;
+    const double start_delta_y = robot.pose.position.y - track_path_.poses.front().pose.position.y;
+    const double lateral_error = std::abs(-std::sin(start_path_yaw_) * start_delta_x + std::cos(start_path_yaw_) * start_delta_y);
+    if (!start_strategy_evaluated_)
+    {
+      direct_start_tracking_ = lateral_error <= direct_tracking_lateral_tolerance_;
+      start_strategy_evaluated_ = true;
+      if (start_speed_guard_.evaluateStart())
+      {
+        LOG_INFO("固定路径起步限速已进入：横向偏差={:.3f}m，航向误差={:.3f}rad，纵向上限={:.3f}m/s，保护距离={:.3f}m", lateral_error, yaw_error, start_offset_speed_limit_, start_speed_limit_distance_);
+      }
+      LOG_INFO("固定路径起点策略已锁定，方向={}，起点距离={:.3f}m，横向误差={:.3f}m，运动方向航向误差={:.3f}rad，策略={}", direction_sign_ > 0 ? "forward" : "backward", start_distance, lateral_error, yaw_error, direct_start_tracking_ ? "direct_tracking" : "strict_alignment");
+    }
+    if (direct_start_tracking_)
+    {
+      if (std::abs(yaw_error) <= direct_tracking_max_yaw_error_)
+      {
+        phase_ = Phase::TRACK_PATH;
+        stable_cycles_ = 0;
+      }
+      else
+      {
+        return rotateCommand(yaw_error, direct_tracking_max_yaw_error_, rotate_to_heading_angular_vel_, tracking_max_angular_accel_, rotate_to_heading_kp_, measured);
+      }
+    }
+    else
+    {
+      if (std::abs(yaw_error) <= initial_yaw_tolerance_)
+      {
+        ++stable_cycles_;
+      }
+      else
+      {
+        stable_cycles_ = 0;
+      }
+      if (stable_cycles_ >= alignment_stable_cycles_)
+      {
+        phase_ = Phase::TRACK_PATH;
+        stable_cycles_ = 0;
+      }
+      else
+      {
+        return rotateCommand(yaw_error, 0.0, rotate_to_heading_angular_vel_, tracking_max_angular_accel_, rotate_to_heading_kp_, measured);
+      }
+    }
+  }
+  const double goal_distance = detail::fixedDistance(robot, track_path_.poses.back());
+  const double vehicle_motion_yaw = detail::fixedAngle(tf2::getYaw(robot.pose.orientation) + (direction_sign_ < 0 ? M_PI : 0.0));
+  const double goal_yaw_error = detail::fixedAngle(goal_path_yaw_ - vehicle_motion_yaw);
+  nearest_index_ = findNearestIndex(robot);
+  if (start_speed_guard_.active())
+  {
+    double local_lateral_error = 0.0;
+    double local_heading_error = 0.0;
+    double start_progress = 0.0;
+    if (detail::calculateStartRecoveryErrors(start_path_points_, nearest_index_, robot.pose.position.x, robot.pose.position.y, tf2::getYaw(robot.pose.orientation), direction_sign_, local_lateral_error, local_heading_error, &start_progress))
+    {
+      start_speed_guard_.observe(local_lateral_error, local_heading_error, direct_tracking_lateral_tolerance_, start_speed_release_yaw_tolerance_, start_speed_release_stable_cycles_, start_progress, start_speed_limit_distance_);
+    }
+    else
+    {
+      start_speed_guard_.resetStability();
+    }
+  }
+  const double effective_linear_limit = std::min(std::min(base_linear_speed_, speed_limit_), start_speed_guard_.active() ? start_offset_speed_limit_ : base_linear_speed_);
+  const auto & goal_position = track_path_.poses.back().pose.position;
+  const double goal_delta_x = robot.pose.position.x - goal_position.x;
+  const double goal_delta_y = robot.pose.position.y - goal_position.y;
+  const double terminal_projection = goal_delta_x * terminal_tangent_x_ + goal_delta_y * terminal_tangent_y_;
+  const bool goal_plane_crossed = nearest_index_ >= goal_tangent_index_ && terminal_projection >= 0.0;
+  const double remaining = remainingDistance(nearest_index_, robot);
+  // 最近点可能已跳到段末，remaining=0 但车还在终点外；此时用实际目标距离补足。
+  // 一旦越过终点切平面，制动距离立即归零，绝不继续倒退。
+  double braking_distance = remaining;
+  if (goal_plane_crossed)
+  {
+    braking_distance = 0.0;
+  }
+  else if (remaining <= stop_tolerance)
+  {
+    braking_distance = goal_distance;
+  }
+  const double effective_remaining = std::max(braking_distance - stop_tolerance, 0.0);
+  if (goal_plane_crossed && track_stop_latched_)
+  {
+    return zeroCommand();
+  }
+  // 制动幅值始终按任务方向计算，倒车符号在最终输出附加。
+  const double current_linear_velocity = std::max(0.0, static_cast<double>(direction_sign_) * measured.linear.x);
+  const double stopping_distance = current_linear_velocity * current_linear_velocity / (2.0 * goal_linear_deceleration_);
+  const double expected_linear_velocity = terminal_convergence_enabled_ ? std::abs(measured.linear.x) : std::max(0.0, effective_linear_limit);
+  const double dynamic_terminal_lookahead_distance = std::clamp(
+    goal_terminal_lookahead_dist_ + goal_terminal_lookahead_speed_gain_ * (expected_linear_velocity - goal_terminal_lookahead_reference_speed_),
+    goal_terminal_lookahead_min_dist_, goal_terminal_lookahead_max_dist_);
+  const auto terminal_position = detail::terminalPosition(goal_distance, goal_xy_tolerance, goal_stop_entry_tolerance_, goal_plane_crossed, track_stop_latched_, track_position_accurate_);
+  if (!track_stop_latched_ && terminal_position.stopped)
+  {
+    track_stop_latched_ = true;
+    track_position_accurate_ = terminal_position.accurate;
+    terminal_tracking_yaw_error_ = goal_yaw_error;
+    phase_ = Phase::STOPPED;
+    LOG_INFO("固定路径终点停车已锁存，位置误差={:.4f}m，终点纵向投影={:.4f}m，锁存跟踪航向误差={:.3f}rad（{:.2f}deg）", goal_distance, terminal_projection, terminal_tracking_yaw_error_, terminal_tracking_yaw_error_ * 180.0 / M_PI);
+  }
+  else if (track_stop_latched_ && (goal_stop_entry_tolerance_ > 0.0 || terminal_convergence_enabled_))
+  {
+    track_position_accurate_ = terminal_convergence_enabled_ ? goal_distance <= goal_xy_tolerance : terminal_position.accurate;
+  }
+  else if (track_stop_latched_ && !track_position_accurate_ && goal_distance <= goal_xy_tolerance)
+  {
+    track_position_accurate_ = true;
+  }
+  if (track_stop_latched_)
+  {
+    return zeroCommand();
+  }
+  const double nominal_lookahead_distance = std::clamp(std::max(lookahead_dist_, std::abs(measured.linear.x) * lookahead_time_), min_lookahead_dist_, max_lookahead_dist_);
+  // 接近终点时收缩到末端动态前视。
+  const double normal_lookahead_distance = std::min(nominal_lookahead_distance, std::max(dynamic_terminal_lookahead_distance, goal_distance));
+  const double lookahead_distance = terminal_convergence_enabled_ ?
+    detail::terminalLookahead(normal_lookahead_distance, dynamic_terminal_lookahead_distance, goal_distance) : normal_lookahead_distance;
+  auto carrot = selectCarrot(nearest_index_, lookahead_distance);
+  carrot.header.frame_id = track_path_.header.frame_id;
+  carrot.header.stamp = robot.header.stamp;
+  geometry_msgs::msg::PoseStamped local_carrot;
+  if (!transformPose(costmap_->getBaseFrameID(), carrot, local_carrot))
+  {
+    throw nav2_core::PlannerException("Unable to transform fixed path lookahead point into robot frame");
+  }
+  const double carrot_distance_squared = local_carrot.pose.position.x * local_carrot.pose.position.x + local_carrot.pose.position.y * local_carrot.pose.position.y;
+  const double curvature = carrot_distance_squared > 1e-6 ? 2.0 * local_carrot.pose.position.y / carrot_distance_squared : 0.0;
+  double linear_magnitude = effective_linear_limit;
+  if (std::abs(curvature) > 1e-6)
+  {
+    linear_magnitude = std::min(linear_magnitude, tracking_angular_vel_limit_ / std::abs(curvature));
+    linear_magnitude = std::min(linear_magnitude, std::sqrt(0.1 / std::abs(curvature)));
+  }
+  const double effective_braking_margin = detail::brakingMargin(dynamic_goal_braking_margin_enabled_, false, measured.linear.x, goal_braking_min_distance_margin_, goal_braking_distance_margin_, goal_braking_margin_transition_speed_);
+  const double braking_reaction_distance = current_linear_velocity * goal_braking_reaction_time_ + effective_braking_margin;
+  const double braking_activation_distance = std::max(approach_velocity_scaling_dist_, stopping_distance + braking_reaction_distance);
+  if (!goal_braking_active_ && effective_remaining <= braking_activation_distance)
+  {
+    goal_braking_active_ = true;
+    last_braking_command_magnitude_ = linear_magnitude;
+    last_braking_update_time_ = node_->now();
+    LOG_INFO("固定路径进入终点平滑制动，剩余距离={:.4f}m，当前速度={:.4f}m/s，制动距离={:.4f}m，目标减速度={:.3f}m/s^2", remaining, current_linear_velocity, stopping_distance, goal_linear_deceleration_);
+  }
+  if (goal_braking_active_)
+  {
+    const double braking_distance_remaining = std::max(effective_remaining - braking_reaction_distance, 0.0);
+    double braking_target = std::min(linear_magnitude, std::sqrt(2.0 * goal_linear_deceleration_ * braking_distance_remaining));
+    // 尚未进入位置容差时保留微量接近速度。
+    if (goal_distance > stop_tolerance)
+    {
+      braking_target = std::min(linear_magnitude, std::max(braking_target, goal_final_approach_velocity_));
+    }
+    // 终点制动保持单调递减，避免一旦命令掉到 0（恢复、低速入场）后永久锁死在 0。
+    linear_magnitude = detail::boundedBrakingCommand(last_braking_command_magnitude_, braking_target);
+    last_braking_command_magnitude_ = linear_magnitude;
+  }
+  geometry_msgs::msg::TwistStamped command;
+  command.header.frame_id = costmap_->getBaseFrameID();
+  command.header.stamp = node_->now();
+  command.twist.linear.x = static_cast<double>(direction_sign_) * linear_magnitude;
+  command.twist.angular.z = std::clamp(command.twist.linear.x * curvature, -tracking_angular_vel_limit_, tracking_angular_vel_limit_);
+  return command;
+}
+
+bool AutonomousFixedPathController::transformPose(const std::string & frame, const geometry_msgs::msg::PoseStamped & input, geometry_msgs::msg::PoseStamped & output) const
+{
+  if (input.header.frame_id == frame)
+  {
+    output = input;
+    return true;
+  }
+  try
+  {
+    tf_->transform(input, output, frame, tf2::durationFromSec(transform_tolerance_));
+    output.header.frame_id = frame;
+    return true;
+  }
+  catch (const tf2::TransformException & error)
+  {
+    RCLCPP_ERROR(node_->get_logger(), "Fixed path transform failed: %s", error.what());
+    return false;
+  }
+}
+
+std::size_t AutonomousFixedPathController::findNearestIndex(const geometry_msgs::msg::PoseStamped & robot_pose)
+{
+  std::size_t best_index = nearest_index_;
+  double best_distance = std::numeric_limits<double>::max();
+  double searched_arc = 0.0;
+  // 仅向前搜索，防止定位抖动让最近点索引回退并重复跟踪已通过路径。
+  for (std::size_t index = nearest_index_; index < track_path_.poses.size(); ++index)
+  {
+    if (index > nearest_index_ && nearest_search_window_ > 0.0)
+    {
+      searched_arc += detail::fixedDistance(track_path_.poses[index - 1], track_path_.poses[index]);
+      if (searched_arc > nearest_search_window_)
+      {
+        break;
+      }
+    }
+    const double distance = detail::fixedDistance(robot_pose, track_path_.poses[index]);
+    if (distance < best_distance)
+    {
+      best_distance = distance;
+      best_index = index;
+    }
+  }
+  return best_index;
+}
+
+double AutonomousFixedPathController::remainingDistance(const std::size_t start_index, const geometry_msgs::msg::PoseStamped & robot_pose) const
+{
+  const double distance = detail::projectedRemainingDistance(start_path_points_, start_index, robot_pose.pose.position.x, robot_pose.pose.position.y);
+  if (!std::isfinite(distance))
+  {
+    throw nav2_core::PlannerException("Unable to project robot pose onto fixed path");
+  }
+  return distance;
+}
+
+geometry_msgs::msg::PoseStamped AutonomousFixedPathController::selectCarrot(const std::size_t start_index, const double lookahead_distance) const
+{
+  double accumulated = 0.0;
+  for (std::size_t index = start_index + 1; index < track_path_.poses.size(); ++index)
+  {
+    accumulated += detail::fixedDistance(track_path_.poses[index - 1], track_path_.poses[index]);
+    if (accumulated >= lookahead_distance)
+    {
+      return track_path_.poses[index];
+    }
+  }
+  // 路径末段不足前视距离时沿终点切线延长 carrot，避免终点前视塌缩。
+  auto carrot = track_path_.poses.back();
+  const double extension_distance = std::max(lookahead_distance - accumulated, 0.0);
+  carrot.pose.position.x += terminal_tangent_x_ * extension_distance;
+  carrot.pose.position.y += terminal_tangent_y_ * extension_distance;
+  return carrot;
+}
+
+geometry_msgs::msg::TwistStamped AutonomousFixedPathController::zeroCommand() const
+{
+  geometry_msgs::msg::TwistStamped command;
+  command.header.frame_id = costmap_->getBaseFrameID();
+  command.header.stamp = node_->now();
+  return command;
+}
+
+geometry_msgs::msg::TwistStamped AutonomousFixedPathController::rotateCommand(
+  const double yaw_error, const double yaw_tolerance, const double max_angular_velocity,
+  const double max_angular_accel, const double angular_kp, const geometry_msgs::msg::Twist & velocity) const
+{
+  auto command = zeroCommand();
+  const double remaining_error = std::abs(yaw_error) - yaw_tolerance;
+  if (remaining_error <= 0.0)
+  {
+    return command;
+  }
+  const double direction = yaw_error > 0.0 ? 1.0 : -1.0;
+  const double proportional_velocity = angular_kp * remaining_error;
+  const double stopping_velocity = std::sqrt(2.0 * max_angular_accel * remaining_error);
+  const double target_velocity = direction * std::min({max_angular_velocity, proportional_velocity, stopping_velocity});
+  command.twist.angular.z = std::clamp(target_velocity, velocity.angular.z - max_angular_accel * control_duration_, velocity.angular.z + max_angular_accel * control_duration_);
+  return command;
+}
+
+const char * AutonomousFixedPathController::phaseName(const Phase phase)
+{
+  switch (phase)
+  {
+    case Phase::ALIGN_START:
+      return "ALIGN_START";
+    case Phase::TRACK_PATH:
+      return "TRACK_PATH";
+    case Phase::STOPPED:
+      return "STOPPED";
+  }
+  return "UNKNOWN";
+}
+
 }
 PLUGINLIB_EXPORT_CLASS(nav2_regulated_modules::AutonomousFixedPathController, nav2_core::Controller)
 PLUGINLIB_EXPORT_CLASS(nav2_regulated_modules::AutonomousCuspGoalChecker, nav2_core::GoalChecker)

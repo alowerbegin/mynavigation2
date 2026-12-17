@@ -108,6 +108,10 @@ private:
   // 原始冻结路径及其分段保持几何一致，指纹用于检测执行前的意外变化。
   nav_msgs::msg::Path frozen_path_;
   std::vector<detail::FixedSegment> frozen_segments_;
+  // 派发分组：把相邻的一对反方向平移段合并成一次 FollowPath，让换向在控制器内部连续完成。
+  // 成员字段 first/last 表示 frozen_segments_ 的索引区间，不使用 direction 与 rotation。
+  std::vector<detail::FixedSegment> frozen_groups_;
+  std::size_t frozen_group_ = 0;
   std::size_t frozen_segment_ = 0;
   std::size_t frozen_cursor_ = 0;
   std::size_t frozen_dispatch_first_ = 0;
