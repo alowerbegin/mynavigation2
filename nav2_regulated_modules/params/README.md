@@ -1,6 +1,6 @@
 # mynavigation2
 
-本目录是 nav2_demo 的统一控制实验副本源码，位于 `nav2change_ws/src/navigation2/`，基于 ROS 2 Humble。默认入口同时提供后台遥控、外部固定路径和单次 Lattice 半自主导航，包含标准 Nav2、自定义底盘接口和仿真场景。
+统一规控源码属于 nav2_demo，位于 `nav2_ws/src/navigation2/`，基于 ROS 2 Humble。默认入口同时提供后台遥控、外部固定路径和单次 Lattice 半自主导航，包含标准 Nav2、自定义底盘接口和仿真场景。
 
 ## 入口选择
 
@@ -50,36 +50,54 @@ sudo apt install ros-humble-navigation2 ros-humble-nav2-bringup
 sudo apt install ros-humble-libg2o
 ```
 
-碰撞监视器的激光／点云半径离群点过滤还使用 PCL 的 `common`、`filters` 模块，依赖已在 [nav2_collision_monitor/package.xml](nav2_collision_monitor/package.xml) 和 [CMakeLists.txt](nav2_collision_monitor/CMakeLists.txt) 声明；按下节通过 rosdep 安装对应依赖。
+碰撞监视器的激光／点云半径离群点过滤还使用 PCL 的 `common`、`filters` 模块，依赖已在 [nav2_collision_monitor/package.xml](../../nav2_collision_monitor/package.xml) 和 [CMakeLists.txt](../../nav2_collision_monitor/CMakeLists.txt) 声明；按下节通过 rosdep 安装对应依赖。
 
-源码其余依赖按下节的 `rosdep install` 命令安装，依赖声明见各包的 `package.xml`。仿真另需 Ignition Gazebo 与 ros_gz 组件，入口说明见 [myworld_bringup](myworld_bringup/README.md) 和 [TurtleBot3 仿真](navigation2_ignition_gazebo_turtlebot3/README.md) 。完成源码构建后，按下节加载本工作空间的 `install/local_setup.bash`。
+源码其余依赖按下节的 `rosdep install` 命令安装，依赖声明见各包的 `package.xml`。仿真另需 Ignition Gazebo 与 ros_gz 组件，入口说明见 [myworld_bringup](../../myworld_bringup/README.md) 和 [TurtleBot3 仿真](../../navigation2_ignition_gazebo_turtlebot3/README.md) 。
 
 ## 目录与构建
 
-源码含 54 个 ROS 包；53 个由当前 colcon 发现，nav2_system_tests 因 COLCON_IGNORE 默认跳过。嵌套 DWB 子包和 turtlebot3 按各自 package.xml 的名称构建，不能用仓库目录名代替包名。
-
-命令从外层 nav2_demo 项目根目录开始；已在 nav2change_ws 时跳过 cd。不在本源码仓库或包目录中运行 colcon，也不同时叠加 learningnav2_ws 环境。
+在新终端进入 `nav2_ws`，避免叠加其他工作空间。首次构建或依赖变化时，先用已初始化的 rosdep 补齐依赖。
 
 ```bash
-cd /mnt/nvme/codex/nav2_demo/nav2change_ws
+cd /mnt/nvme/codex/nav2_demo/nav2_ws
 source /opt/ros/humble/setup.bash
-# 首次准备依赖；需要已配置 ROS 2 / rosdep，实际安装由使用者执行。
-rosdep install --from-paths src --ignore-src -r -y --rosdistro humble
-colcon build --symlink-install --parallel-workers 1 \
-  --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
-source install/local_setup.bash
+rosdep install --from-paths src/navigation2 --ignore-src -r -y --rosdistro humble
 ```
 
-仅构建规控及其工作空间依赖：
+### 编译并安装 navigation2
+
+在工作空间根目录执行。当前可发现 53 个包，`nav2_system_tests` 由 `COLCON_IGNORE` 排除。命令动态读取包名，最多同时编译 3 个包，使用 Release 模式，关闭测试和符号链接安装。重复执行会复用已有的 `build/`、`install/` 和 `log/` 目录。
 
 ```bash
-# 在 nav2change_ws，先加载 /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-up-to nav2_regulated_modules \
-  --cmake-args -DBUILD_TESTING=OFF
-source install/local_setup.bash
+cd /mnt/nvme/codex/nav2_demo/nav2_ws
+source /opt/ros/humble/setup.bash
+colcon build --base-paths src \
+  --packages-select $(colcon list --base-paths src/navigation2 --names-only) \
+  --executor parallel --parallel-workers 3 \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
 ```
 
-依赖基线为 Ubuntu 22.04／ROS 2 Humble；仿真另需 Ignition Gazebo 与 ros_gz 组件，TEB 另依赖 g2o。具体依赖看各包 manifest 和构建声明。构建、定向测试和运行验证的证据见后文验证记录。构建临时文件和 ROS 日志可通过 TMPDIR、ROS_LOG_DIR 指向可写数据盘，避免系统盘不足。
+### 仅更新规控包
+
+完整构建成功后，若仅修改了 `nav2_regulated_modules` 的源码、参数或启动文件，且依赖未变，可单独重新编译安装该包。
+
+```bash
+cd /mnt/nvme/codex/nav2_demo/nav2_ws
+source /opt/ros/humble/setup.bash
+colcon build --base-paths src --packages-select nav2_regulated_modules \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
+```
+
+### 加载并核对安装路径
+
+构建成功后，在每个运行终端执行以下命令。输出应为 `/mnt/nvme/codex/nav2_demo/nav2_ws/install/nav2_regulated_modules`。
+
+```bash
+source /mnt/nvme/codex/nav2_demo/nav2_ws/install/setup.bash
+ros2 pkg prefix nav2_regulated_modules
+```
 
 ## 默认实车启动与综合 RViz
 
@@ -87,12 +105,12 @@ source install/local_setup.bash
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /mnt/nvme/codex/nav2_demo/nav2change_ws/install/local_setup.bash
+source /mnt/nvme/codex/nav2_demo/nav2_ws/install/local_setup.bash
 ros2 pkg prefix nav2_regulated_modules
 ros2 launch nav2_regulated_modules regulated_modules.launch.py
 ```
 
-包前缀应指向 `nav2change_ws/install/nav2_regulated_modules`。默认系统时间，地图 `/userdata/map/pbstream/out.yaml`，参数为包内 `params/regulated_modules.yaml`，内置 RViz 默认关闭。其他地图用 `map:=实际路径` 指定。
+包前缀应指向 `nav2_ws/install/nav2_regulated_modules`。默认系统时间，地图 `/userdata/map/pbstream/out.yaml`，参数为包内 `params/regulated_modules.yaml`，内置 RViz 默认关闭。其他地图用 `map:=实际路径` 指定。
 
 另一个同环境终端运行综合视图。
 
@@ -165,7 +183,7 @@ ros2 launch cartographer_ros cartographer.launch.py
 
 ## 隔离本机虚拟定位验证
 
-以下合成输入用于独立本机测试。所有测试终端先加载 nav2change_ws 环境，再使用同一隔离域。
+以下合成输入用于独立本机测试。所有测试终端先加载 nav2_ws 环境，再使用同一隔离域。
 
 ```bash
 export ROS_DOMAIN_ID=219
@@ -320,7 +338,7 @@ W／S／A／D 或方向键
 
 ### 两个终端启动
 
-先准备实际定位、传感器、底盘驱动和 `/motion_state` 反馈。在新的终端加载本次编译的 `nav2_ws`，避免沿用旧 `nav2change_ws` 环境。以下以 ROS 域 0 为例；若实车使用其他域，两个终端及定位、底盘节点都改为实际域，并保持 DDS 配置一致。
+先准备实际定位、传感器、底盘驱动和 `/motion_state` 反馈。在新的终端加载本次编译的 `nav2_ws`，避免沿用其他工作空间的环境。以下以 ROS 域 0 为例；若实车使用其他域，两个终端及定位、底盘节点都改为实际域，并保持 DDS 配置一致。
 
 终端一启动统一规控，后台待命遥控、固定路径与半自主 Lattice：
 
