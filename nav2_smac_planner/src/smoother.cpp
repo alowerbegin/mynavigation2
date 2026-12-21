@@ -17,6 +17,8 @@
 #include <vector>
 #include <memory>
 #include "nav2_smac_planner/smoother.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/footprint_collision_checker.hpp"
 
 namespace nav2_smac_planner
 {
@@ -39,6 +41,53 @@ void Smoother::initialize(const double & min_turning_radius)
   state_space_ = std::make_unique<ompl::base::DubinsStateSpace>(min_turning_rad_);
 }
 
+void Smoother::setFootprint(const nav2_costmap_2d::Footprint & footprint)
+{
+  footprint_ = footprint;
+  footprint_radius_ = 0.0;
+  for (const auto & point : footprint_) {
+    footprint_radius_ = std::max(footprint_radius_, std::hypot(point.x, point.y));
+  }
+  use_footprint_ = !footprint_.empty();
+}
+
+bool Smoother::pathFootprintValid(
+  const nav_msgs::msg::Path & path,
+  const nav2_costmap_2d::Costmap2D * costmap) const
+{
+  // 未设置足迹的调用方（Hybrid/2D旧接口）保持原平滑行为；Lattice 每次平滑前都会显式设置足迹。
+  if (!use_footprint_ || !costmap) {
+    return true;
+  }
+  nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(
+    const_cast<nav2_costmap_2d::Costmap2D *>(costmap));
+  for (std::size_t i = 1; i < path.poses.size(); ++i) {
+    const auto & a = path.poses[i - 1].pose;
+    const auto & b = path.poses[i].pose;
+    const double yaw_a = tf2::getYaw(a.orientation);
+    const double yaw_b = tf2::getYaw(b.orientation);
+    const double yaw_delta = angles::shortest_angular_distance(yaw_a, yaw_b);
+    const double distance = std::hypot(
+      b.position.x - a.position.x, b.position.y - a.position.y);
+    const double swept = distance + footprint_radius_ * std::abs(yaw_delta);
+    const int steps = std::max(1, static_cast<int>(std::ceil(swept / 0.005)));
+    for (int step = 1; step <= steps; ++step) {
+      const double t = static_cast<double>(step) / static_cast<double>(steps);
+      const double x = a.position.x + t * (b.position.x - a.position.x);
+      const double y = a.position.y + t * (b.position.y - a.position.y);
+      const double yaw = yaw_a + t * yaw_delta;
+      const double cost = checker.footprintCostAtPose(x, y, yaw, footprint_);
+      if (!std::isfinite(cost) || cost < 0.0 ||
+        (cost >= nav2_costmap_2d::LETHAL_OBSTACLE &&
+        cost != nav2_costmap_2d::NO_INFORMATION))
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool Smoother::smooth(
   nav_msgs::msg::Path & path,
   const nav2_costmap_2d::Costmap2D * costmap,
@@ -53,6 +102,7 @@ bool Smoother::smooth(
   steady_clock::time_point start = steady_clock::now();
   double time_remaining = max_time;
   bool success = true, reversing_segment;
+  const auto original_path = path;
   nav_msgs::msg::Path curr_path_segment;
   curr_path_segment.header = path.header;
   std::vector<PathSegment> path_segments = findDirectionalPathSegments(path);
@@ -91,6 +141,13 @@ bool Smoother::smooth(
     }
   }
 
+  if (!pathFootprintValid(path, costmap)) {
+    RCLCPP_WARN(
+      rclcpp::get_logger("SmacPlannerSmoother"),
+      "Smoothed path failed full footprint validation; using original path.");
+    path = original_path;
+    return false;
+  }
   return success;
 }
 
@@ -354,6 +411,8 @@ void Smoother::findBoundaryExpansion(
   double y_m = start.position.y;
 
   // Get intermediary poses
+  nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(
+    const_cast<nav2_costmap_2d::Costmap2D *>(costmap));
   for (double i = 0; i <= expansion.path_end_idx; i++) {
     state_space_->interpolate(from(), to(), i / expansion.path_end_idx, s());
     reals = s.reals();
@@ -364,10 +423,20 @@ void Smoother::findBoundaryExpansion(
     y = reals[1];
 
     // Check for collision
-    unsigned int mx, my;
-    costmap->worldToMap(x, y, mx, my);
-    if (static_cast<float>(costmap->getCost(mx, my)) >= INSCRIBED) {
-      expansion.in_collision = true;
+    if (use_footprint_) {
+      const double cost = checker.footprintCostAtPose(x, y, theta, footprint_);
+      if (!std::isfinite(cost) || cost < 0.0 ||
+        (cost >= nav2_costmap_2d::LETHAL_OBSTACLE &&
+        cost != nav2_costmap_2d::NO_INFORMATION))
+      {
+        expansion.in_collision = true;
+      }
+    } else {
+      unsigned int mx, my;
+      costmap->worldToMap(x, y, mx, my);
+      if (static_cast<float>(costmap->getCost(mx, my)) >= INSCRIBED) {
+        expansion.in_collision = true;
+      }
     }
 
     // Integrate path length

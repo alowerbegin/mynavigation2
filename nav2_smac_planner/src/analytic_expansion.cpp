@@ -17,6 +17,8 @@
 #include <ompl/base/spaces/ReedsSheppStateSpace.h>
 
 #include <algorithm>
+#include <cmath>
+#include <type_traits>
 #include <vector>
 #include <memory>
 
@@ -80,6 +82,117 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
     if (analytic_iterations <= 0) {
       // Reset the counter and try the analytic path expansion
       analytic_iterations = desired_iterations;
+      if constexpr (std::is_same_v<NodeT, NodeLattice>) {
+        if (_search_info.analytic_expansion_max_length > 0.0 && costmap) {
+          const double resolution = costmap->getResolution();
+          const double bin_size = 2.0 * M_PI /
+            static_cast<double>(_collision_checker->getPrecomputedAngles().size());
+          auto & motion_table = NodeLattice::motion_table;
+          auto build_dense = [&](NodeLattice * from_node,
+              NodeLattice::CoordinateVector & trajectory) -> bool
+            {
+              ompl::base::ScopedState<> from(motion_table.state_space);
+              ompl::base::ScopedState<> to(motion_table.state_space);
+              ompl::base::ScopedState<> sample(motion_table.state_space);
+              const unsigned int from_bin = static_cast<unsigned int>(from_node->pose.theta);
+              const unsigned int to_bin = static_cast<unsigned int>(goal_node->pose.theta);
+              from[0] = from_node->pose.x;
+              from[1] = from_node->pose.y;
+              from[2] = motion_table.getAngleFromBin(from_bin);
+              to[0] = goal_node->pose.x;
+              to[1] = goal_node->pose.y;
+              to[2] = motion_table.getAngleFromBin(to_bin);
+              const double distance = motion_table.state_space->distance(from(), to());
+              if (distance > _search_info.analytic_expansion_max_length) {
+                return false;
+              }
+              // 直接按约5cm输出采样，保持与 lattice 基元/控制器分段一致。
+              const int steps = std::max(
+                1, static_cast<int>(std::ceil(distance * resolution / 0.05)));
+              trajectory.clear();
+              trajectory.reserve(static_cast<std::size_t>(steps));
+              for (int i = 1; i <= steps; ++i) {
+                motion_table.state_space->interpolate(
+                  from(), to(), static_cast<double>(i) / static_cast<double>(steps), sample());
+                const auto reals = sample.reals();
+                double theta = std::fmod(reals[2], 2.0 * M_PI);
+                if (theta < 0.0) {
+                  theta += 2.0 * M_PI;
+                }
+                trajectory.emplace_back(
+                  static_cast<float>(reals[0]),
+                  static_cast<float>(reals[1]),
+                  static_cast<float>(theta));
+              }
+              // 按最终输出的线性插值路径做5mm连续足迹校验，通过后冻结前校验不会再拒绝。
+              if (trajectory.size() == 1 &&
+                _collision_checker->inCollision(
+                  trajectory.front().x, trajectory.front().y,
+                  static_cast<float>(trajectory.front().theta / bin_size),
+                  _traverse_unknown))
+              {
+                return false;
+              }
+              for (std::size_t index = 1; index < trajectory.size(); ++index) {
+                const auto & a = trajectory[index - 1];
+                const auto & b = trajectory[index];
+                const double dx = static_cast<double>(b.x) - a.x;
+                const double dy = static_cast<double>(b.y) - a.y;
+                const double distance_m = std::hypot(dx, dy) * resolution;
+                const double yaw_delta = std::remainder(
+                  static_cast<double>(b.theta) - a.theta, 2.0 * M_PI);
+                const double swept = distance_m + 0.8 * std::abs(yaw_delta);
+                const int sample_steps = std::max(
+                  1, static_cast<int>(std::ceil(swept / 0.005)));
+                for (int k = 1; k <= sample_steps; ++k) {
+                  const double t = static_cast<double>(k) / static_cast<double>(sample_steps);
+                  const double x = static_cast<double>(a.x) + t * dx;
+                  const double y = static_cast<double>(a.y) + t * dy;
+                  const double theta = static_cast<double>(a.theta) + t * yaw_delta;
+                  if (_collision_checker->inCollision(
+                      static_cast<float>(x),
+                      static_cast<float>(y),
+                      static_cast<float>(theta / bin_size),
+                      _traverse_unknown))
+                  {
+                    return false;
+                  }
+                }
+              }
+              return true;
+            };
+          NodeLattice::CoordinateVector best_trajectory;
+          if (build_dense(current_node, best_trajectory)) {
+            NodeLattice * best_node = current_node;
+            NodeLattice * test_node = current_node;
+            for (int i = 0; i < 8; i++) {
+              if (test_node->parent && test_node->parent->parent &&
+                test_node->parent->parent->parent &&
+                test_node->parent->parent->parent->parent &&
+                test_node->parent->parent->parent->parent->parent)
+              {
+                test_node = test_node->parent->parent->parent->parent->parent;
+                NodeLattice::CoordinateVector candidate;
+                if (!build_dense(test_node, candidate)) {
+                  break;
+                }
+                best_trajectory = std::move(candidate);
+                best_node = test_node;
+              } else {
+                break;
+              }
+            }
+            goal_node->analytic_trajectory = std::move(best_trajectory);
+            goal_node->has_analytic_trajectory = true;
+            goal_node->parent = best_node;
+            cleanNode(goal_node);
+            goal_node->visited();
+            return goal_node;
+          }
+        }
+        analytic_iterations--;
+        return nullptr;
+      }
       AnalyticExpansionNodes analytic_nodes = getAnalyticPath(current_node, goal_node, getter);
       if (!analytic_nodes.empty()) {
         // If we have a valid path, attempt to refine it

@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "nav2_costmap_2d/costmap_2d.hpp"
+#include "nav2_costmap_2d/footprint_collision_checker.hpp"
 #include "nav2_smac_planner/types.hpp"
 #include "nav2_smac_planner/constants.hpp"
 #include "nav2_util/geometry_utils.hpp"
@@ -104,6 +105,8 @@ public:
    */
   void initialize(
     const double & min_turning_radius);
+
+  void setFootprint(const nav2_costmap_2d::Footprint & footprint);
 
   /**
    * @brief Smoother API method
@@ -231,7 +234,14 @@ protected:
     nav_msgs::msg::Path & path,
     bool & reversing_segment);
 
+  bool pathFootprintValid(
+    const nav_msgs::msg::Path & path,
+    const nav2_costmap_2d::Costmap2D * costmap) const;
+
   double min_turning_rad_, tolerance_, data_w_, smooth_w_;
+  nav2_costmap_2d::Footprint footprint_;
+  double footprint_radius_ {0.0};
+  bool use_footprint_ {false};
   int max_its_, refinement_ctr_;
   bool is_holonomic_, do_refinement_;
   MotionModel motion_model_;

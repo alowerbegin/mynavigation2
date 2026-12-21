@@ -101,14 +101,24 @@ bool GridCollisionChecker::inCollision(
   }
 
   // Assumes setFootprint already set
-  double wx, wy;
-  costmap_->mapToWorld(static_cast<double>(x), static_cast<double>(y), wx, wy);
+  // x/y 是连续栅格坐标（partial cells），必须保留小数部分；mapToWorld 参数是
+  // unsigned int，会把连续坐标截断到格心，导致轨迹与校验位置相差最多半格。
+  const double wx = costmap_->getOriginX() +
+    (static_cast<double>(x) + 0.5) * costmap_->getResolution();
+  const double wy = costmap_->getOriginY() +
+    (static_cast<double>(y) + 0.5) * costmap_->getResolution();
+  const double cell_x = static_cast<double>(x) + 0.5;
+  const double cell_y = static_cast<double>(y) + 0.5;
+  if (cell_x >= costmap_->getSizeInCellsX() || cell_y >= costmap_->getSizeInCellsY()) {
+    return true;
+  }
+  const unsigned int center_x = static_cast<unsigned int>(std::floor(cell_x));
+  const unsigned int center_y = static_cast<unsigned int>(std::floor(cell_y));
 
   if (!footprint_is_radius_) {
     // if footprint, then we check for the footprint's points, but first see
     // if the robot is even potentially in an inscribed collision
-    footprint_cost_ = costmap_->getCost(
-      static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+    footprint_cost_ = costmap_->getCost(center_x, center_y);
 
     if (footprint_cost_ < possible_inscribed_cost_) {
       if (possible_inscribed_cost_ > 0) {
@@ -135,15 +145,17 @@ bool GridCollisionChecker::inCollision(
     }
 
     // if possible inscribed, need to check actual footprint pose.
-    // Use precomputed oriented footprints are done on initialization,
-    // offset by translation value to collision check
+    // 按传入的连续朝向角精确旋转足迹，避免朝向分桶造成的角点偏差。
+    const double bin_size = 2.0 * M_PI / static_cast<double>(angles_.size());
+    const double yaw = static_cast<double>(angle_bin) * bin_size;
+    const double sin_yaw = std::sin(yaw);
+    const double cos_yaw = std::cos(yaw);
     geometry_msgs::msg::Point new_pt;
-    const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[angle_bin];
     nav2_costmap_2d::Footprint current_footprint;
-    current_footprint.reserve(oriented_footprint.size());
-    for (unsigned int i = 0; i < oriented_footprint.size(); ++i) {
-      new_pt.x = wx + oriented_footprint[i].x;
-      new_pt.y = wy + oriented_footprint[i].y;
+    current_footprint.reserve(unoriented_footprint_.size());
+    for (unsigned int i = 0; i < unoriented_footprint_.size(); ++i) {
+      new_pt.x = wx + unoriented_footprint_[i].x * cos_yaw - unoriented_footprint_[i].y * sin_yaw;
+      new_pt.y = wy + unoriented_footprint_[i].x * sin_yaw + unoriented_footprint_[i].y * cos_yaw;
       current_footprint.push_back(new_pt);
     }
 
@@ -157,8 +169,7 @@ bool GridCollisionChecker::inCollision(
     return footprint_cost_ >= OCCUPIED;
   } else {
     // if radius, then we can check the center of the cost assuming inflation is used
-    footprint_cost_ = costmap_->getCost(
-      static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+    footprint_cost_ = costmap_->getCost(center_x, center_y);
 
     if (footprint_cost_ == UNKNOWN && traverse_unknown) {
       return false;

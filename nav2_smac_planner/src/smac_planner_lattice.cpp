@@ -379,6 +379,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
 
   // Smooth plan
   if (_smoother && num_iterations > 1) {
+    _smoother->setFootprint(_costmap_ros->getRobotFootprint());
     _smoother->smooth(plan, _costmap, time_remaining);
   }
 

@@ -602,6 +602,10 @@ void NodeLattice::addNodeToPath(
       }
       path.push_back(prim_pose);
     }
+  } else if (current_node->has_analytic_trajectory) {
+    // 路径回溯方向是从终点回到父节点，解析轨迹需反向追加（与运动基元 crbegin 一致）。
+    path.insert(path.end(),
+      current_node->analytic_trajectory.rbegin(), current_node->analytic_trajectory.rend());
   } else {
     // For analytic expansion nodes where there is no valid motion primitive
     path.push_back(current_node->pose);

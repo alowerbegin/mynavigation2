@@ -153,6 +153,8 @@ public:
   inline void setPose(const Coordinates & pose_in)
   {
     pose = pose_in;
+    has_analytic_trajectory = false;
+    analytic_trajectory.clear();
   }
 
   /**
@@ -416,6 +418,8 @@ public:
 
   NodeLattice * parent;
   Coordinates pose;
+  CoordinateVector analytic_trajectory;
+  bool has_analytic_trajectory {false};
   static LatticeMotionTable motion_table;
   // Dubin / Reeds-Shepp lookup and size for dereferencing
   static LookupTable dist_heuristic_lookup_table;
