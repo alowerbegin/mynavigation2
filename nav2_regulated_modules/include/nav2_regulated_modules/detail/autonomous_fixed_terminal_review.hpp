@@ -135,10 +135,10 @@ inline FixedReviewPhase reviewFixedTerminal(FixedTerminalReview & state, const d
   }
   if (!stationary)
   {
-    state.brake_complete = false;
-    state.brake_since.reset();
+    // 航向已在门限内但仍有余速时继续由 ALIGN_GOAL 的朝向控制器平滑制动到停稳，
+    // 不立即切 BRAKE 清零指令，避免以 0.3rad/s 滑过目标后来回反向修正。
     state.settled_since.reset();
-    state.phase = FixedReviewPhase::BRAKE;
+    state.phase = FixedReviewPhase::ALIGN_GOAL;
     return state.phase;
   }
   if (!state.settled_since)

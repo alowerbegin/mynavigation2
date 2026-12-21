@@ -150,6 +150,7 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   resume_stable_duration_ = parameter("resume_stable_duration", 0.15);
   resume_distance_ = parameter("resume_distance", 0.2);
   resume_linear_acceleration_ = parameter("resume_linear_acceleration", 0.5);
+  start_release_jerk_ = parameter("start_release_jerk", 1.0);
   nav2_util::declare_parameter_if_not_declared(node_, name + ".rotation_distance", rclcpp::ParameterValue(1e-6));
   rotation_distance_ = node_->get_parameter(name + ".rotation_distance").as_double();
   nav2_util::declare_parameter_if_not_declared(node_, name + ".rotation_position_tolerance", rclcpp::ParameterValue(0.0));
@@ -1138,6 +1139,10 @@ void AutonomousFixedPathController::loadTrackPath(const nav_msgs::msg::Path & pa
     start_speed_prebraking_ = true;
   }
   nearest_index_ = 0;
+  start_release_speed_limit_ = 0.0;
+  start_release_acceleration_ = 0.0;
+  curvature_speed_limit_initialized_ = false;
+  curvature_speed_target_initialized_ = false;
   goal_tangent_index_ = goal_tangent_index;
   direction_sign_ = direction_cosine > 0.0 ? 1 : -1;
   start_path_yaw_ = detail::fixedAngle(tf2::getYaw(path.poses.front().pose.orientation) + (direction_sign_ < 0 ? M_PI : 0.0));
@@ -1149,8 +1154,6 @@ void AutonomousFixedPathController::loadTrackPath(const nav_msgs::msg::Path & pa
   track_stop_latched_ = false;
   track_position_accurate_ = false;
   terminal_tracking_yaw_error_ = 0.0;
-  last_braking_command_magnitude_ = 0.0;
-  last_braking_update_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   if (preserve_start)
   {
     // 续段：换向点两侧车头朝向相同，不需要重新对准，也不重新启用起步限速。
@@ -1280,7 +1283,42 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
       start_speed_guard_.resetStability();
     }
   }
-  const double effective_linear_limit = std::min(std::min(base_linear_speed_, speed_limit_), start_speed_guard_.active() ? start_offset_speed_limit_ : base_linear_speed_);
+  const double speed_ceiling = std::min(base_linear_speed_, speed_limit_);
+  const double active_ceiling = start_speed_guard_.active() ?
+    std::min(start_offset_speed_limit_, speed_ceiling) : speed_ceiling;
+  if (start_release_speed_limit_ > active_ceiling)
+  {
+    start_release_speed_limit_ = active_ceiling;
+    start_release_acceleration_ = 0.0;
+  }
+  else if (start_release_speed_limit_ < active_ceiling)
+  {
+    const double jerk = std::max(start_release_jerk_, 1e-3);
+    const double max_acceleration = std::max(resume_linear_acceleration_, 0.0);
+    const double remaining = active_ceiling - start_release_speed_limit_;
+    const double stopping_gain =
+      0.5 * start_release_acceleration_ * start_release_acceleration_ / jerk;
+    if (remaining <= stopping_gain)
+    {
+      start_release_acceleration_ = std::max(0.0, start_release_acceleration_ - jerk * period_);
+    }
+    else
+    {
+      start_release_acceleration_ = std::min(max_acceleration, start_release_acceleration_ + jerk * period_);
+    }
+    start_release_speed_limit_ = std::min(
+      active_ceiling, start_release_speed_limit_ + start_release_acceleration_ * period_);
+    if (start_release_speed_limit_ >= active_ceiling)
+    {
+      start_release_speed_limit_ = active_ceiling;
+      start_release_acceleration_ = 0.0;
+    }
+  }
+  else
+  {
+    start_release_acceleration_ = 0.0;
+  }
+  const double effective_linear_limit = start_release_speed_limit_;
   const auto & goal_position = track_path_.poses.back().pose.position;
   const double goal_delta_x = robot.pose.position.x - goal_position.x;
   const double goal_delta_y = robot.pose.position.y - goal_position.y;
@@ -1346,20 +1384,82 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
   }
   const double carrot_distance_squared = local_carrot.pose.position.x * local_carrot.pose.position.x + local_carrot.pose.position.y * local_carrot.pose.position.y;
   const double curvature = carrot_distance_squared > 1e-6 ? 2.0 * local_carrot.pose.position.y / carrot_distance_squared : 0.0;
-  double linear_magnitude = effective_linear_limit;
-  if (std::abs(curvature) > 1e-6)
+  // 向前按固定弧长（0.5m）对相邻路径点三点曲率做弧长加权平均，不随实测速度变化，避免速度↔前瞻窗口反馈振荡。
+  double preview_curvature = 0.0;
+  if (track_path_.poses.size() >= 3)
   {
-    linear_magnitude = std::min(linear_magnitude, tracking_angular_vel_limit_ / std::abs(curvature));
-    linear_magnitude = std::min(linear_magnitude, std::sqrt(0.1 / std::abs(curvature)));
+    constexpr double preview_distance = 0.5;
+    double preview_arc = 0.0;
+    double weighted_curvature = 0.0;
+    double curvature_weight = 0.0;
+    for (std::size_t index = std::min(nearest_index_, track_path_.poses.size() - 3);
+      index + 2 < track_path_.poses.size() && preview_arc < preview_distance; ++index)
+    {
+      const auto & a = track_path_.poses[index].pose.position;
+      const auto & b = track_path_.poses[index + 1].pose.position;
+      const auto & c = track_path_.poses[index + 2].pose.position;
+      const double abx = b.x - a.x;
+      const double aby = b.y - a.y;
+      const double bcx = c.x - b.x;
+      const double bcy = c.y - b.y;
+      const double ab = std::hypot(abx, aby);
+      const double bc = std::hypot(bcx, bcy);
+      if (ab <= 1e-6 || bc <= 1e-6)
+      {
+        continue;
+      }
+      const double turn = std::abs(std::atan2(abx * bcy - aby * bcx, abx * bcx + aby * bcy));
+      const double weight = std::min(ab, preview_distance - preview_arc);
+      weighted_curvature += (turn / (0.5 * (ab + bc))) * weight;
+      curvature_weight += weight;
+      preview_arc += ab;
+    }
+    preview_curvature = curvature_weight > 1e-6 ? weighted_curvature / curvature_weight : 0.0;
   }
+  const double speed_curvature = std::max(std::abs(curvature), preview_curvature);
+  double curvature_speed_target = speed_ceiling;
+  if (speed_curvature > 1e-6)
+  {
+    curvature_speed_target = std::min(curvature_speed_target, tracking_angular_vel_limit_ / speed_curvature);
+    curvature_speed_target = std::min(curvature_speed_target, std::sqrt(0.1 / speed_curvature));
+  }
+  constexpr double target_filter_tau = 0.12;
+  const double target_filter_alpha = 1.0 - std::exp(-std::max(period_, 1e-4) / target_filter_tau);
+  if (!curvature_speed_target_initialized_)
+  {
+    curvature_speed_target_filtered_ = curvature_speed_target;
+    curvature_speed_target_initialized_ = true;
+  }
+  else
+  {
+    curvature_speed_target_filtered_ += target_filter_alpha * (curvature_speed_target - curvature_speed_target_filtered_);
+  }
+  const double target = curvature_speed_target_filtered_;
+  constexpr double curvature_speed_deadband = 0.02;
+  if (!curvature_speed_limit_initialized_)
+  {
+    curvature_speed_limit_ = target;
+    curvature_speed_limit_initialized_ = true;
+  }
+  else if (target < curvature_speed_limit_ - curvature_speed_deadband)
+  {
+    constexpr double curvature_speed_deceleration = 0.3;
+    curvature_speed_limit_ = std::max(
+      target, curvature_speed_limit_ - curvature_speed_deceleration * period_);
+  }
+  else if (target > curvature_speed_limit_ + curvature_speed_deadband)
+  {
+    constexpr double curvature_speed_acceleration = 0.2;
+    curvature_speed_limit_ = std::min(
+      target, curvature_speed_limit_ + curvature_speed_acceleration * period_);
+  }
+  double linear_magnitude = std::min(effective_linear_limit, curvature_speed_limit_);
   const double effective_braking_margin = detail::brakingMargin(dynamic_goal_braking_margin_enabled_, false, measured.linear.x, goal_braking_min_distance_margin_, goal_braking_distance_margin_, goal_braking_margin_transition_speed_);
   const double braking_reaction_distance = current_linear_velocity * goal_braking_reaction_time_ + effective_braking_margin;
   const double braking_activation_distance = std::max(approach_velocity_scaling_dist_, stopping_distance + braking_reaction_distance);
   if (!goal_braking_active_ && effective_remaining <= braking_activation_distance)
   {
     goal_braking_active_ = true;
-    last_braking_command_magnitude_ = linear_magnitude;
-    last_braking_update_time_ = node_->now();
     LOG_INFO("固定路径进入终点平滑制动，剩余距离={:.4f}m，当前速度={:.4f}m/s，制动距离={:.4f}m，目标减速度={:.3f}m/s^2", remaining, current_linear_velocity, stopping_distance, goal_linear_deceleration_);
   }
   if (goal_braking_active_)
@@ -1371,9 +1471,7 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
     {
       braking_target = std::min(linear_magnitude, std::max(braking_target, goal_final_approach_velocity_));
     }
-    // 终点制动保持单调递减，避免一旦命令掉到 0（恢复、低速入场）后永久锁死在 0。
-    linear_magnitude = detail::boundedBrakingCommand(last_braking_command_magnitude_, braking_target);
-    last_braking_command_magnitude_ = linear_magnitude;
+    linear_magnitude = braking_target;
   }
   geometry_msgs::msg::TwistStamped command;
   command.header.frame_id = costmap_->getBaseFrameID();

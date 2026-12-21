@@ -174,8 +174,6 @@ private:
   double terminal_tangent_x_ = 0.0;
   double terminal_tangent_y_ = 0.0;
   double terminal_tracking_yaw_error_ = 0.0;
-  double last_braking_command_magnitude_ = 0.0;
-  rclcpp::Time last_braking_update_time_ { 0, 0, RCL_ROS_TIME };
   double nearest_search_window_ = 0.5;
   // 跟踪参数，参数名统一加 tracker. 前缀，与现有 launch 的 tracker 字典保持一致。
   double base_linear_speed_ = 0.5;
@@ -187,6 +185,9 @@ private:
   double start_position_tolerance_ = 1.20;
   double direct_tracking_lateral_tolerance_ = 0.20;
   double start_offset_speed_limit_ = 0.30;
+  double start_release_speed_limit_ = 0.0;
+  double start_release_acceleration_ = 0.0;
+  double start_release_jerk_ = 1.0;
   double start_speed_limit_distance_ = 0.50;
   double start_speed_release_yaw_tolerance_ = 0.3490658503988659;
   int start_speed_release_stable_cycles_ = 10;
@@ -264,6 +265,10 @@ private:
   // 旋转段的位置验收半径；节点回退为 0，统一 Lattice 配置传入 0.05 米。
   double rotation_position_tolerance_ = 0.0;
   double rotation_distance_ = 0.008;
+  double curvature_speed_limit_ = 0.0;
+  bool curvature_speed_limit_initialized_ = false;
+  double curvature_speed_target_filtered_ = 0.0;
+  bool curvature_speed_target_initialized_ = false;
   std::optional<double> blocked_;
   std::optional<double> clear_;
 };

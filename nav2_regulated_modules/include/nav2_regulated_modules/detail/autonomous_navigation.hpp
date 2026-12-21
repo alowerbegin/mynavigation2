@@ -91,20 +91,31 @@ inline double autonomousApproachLimit(const double distance, const double tolera
 
 inline double autonomousHeadingCommand(const double error, const double measured, const double max_speed, const double acceleration, const double period, const double tolerance)
 {
-  // 留出下游平滑和反馈延迟的制动角度；目标越过后先令零速，不立即反转。
-  const double remaining = std::abs(error) - 0.6 * tolerance - 0.2 * std::abs(measured);
+  (void)acceleration;
+  (void)period;
+  const double abs_error = std::abs(error);
+  // 仍在向目标反方向运动时先制动到零，不在高速状态直接反向加速，避免来回摆动。
+  if (error * measured < -1e-4)
+  {
+    return 0.0;
+  }
+  // 留出死区与反馈延迟角，按实测底盘可用角减速度（保守取0.25rad/s²）反解
+  // 允许角速度，接近目标时提前减速到零，避免滑过目标后再反向补转。
+  const double remaining = std::max(
+    0.0, abs_error - 0.15 * tolerance - 0.12 * std::abs(measured));
   if (remaining <= 0.0)
   {
     return 0.0;
   }
-  if (error * measured < -0.0001)
+  constexpr double effective_deceleration = 0.25;
+  double speed = std::min(
+    max_speed, std::sqrt(2.0 * effective_deceleration * remaining));
+  // 已朝目标运动时按实测角速度阻尼，提前收速。
+  if (error * measured > 0.0)
   {
-    return 0.0;
+    speed = std::max(0.0, speed - 0.1 * std::abs(measured));
   }
-  const double cap = std::min(max_speed, std::sqrt(acceleration * remaining));
-  const double desired = std::clamp(1.5 * error, -cap, cap);
-  const double limited = std::clamp(desired, measured - acceleration * period, measured + acceleration * period);
-  return error > 0.0 ? std::max(0.0, limited) : std::min(0.0, limited);
+  return error > 0.0 ? speed : -speed;
 }
 
 inline bool autonomousSettled(const bool valid, const double now, const double duration, std::optional<double> & since)
