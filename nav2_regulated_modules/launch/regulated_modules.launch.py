@@ -109,7 +109,7 @@ class NavigationRewrittenYaml(RewrittenYaml):
                          # 中间段复核容差与 cusp goal checker 对齐；状态格模式的终点旋转会带来厘米级滑移。
                          autonomous_fixed_cusp_xy_tolerance=0.01,
                          # 分段判据必须与控制器一致，否则 navigator 认为的单段会被控制器再次切分。
-                         autonomous_fixed_rotation_distance=0.025,
+                         autonomous_fixed_rotation_distance=0.008,
                          # 旋转段位置验收半径，与控制器 rotation_position_tolerance 保持一致。
                          autonomous_fixed_rotation_position_tolerance=0.05,
                          autonomous_fixed_short_pause_timeout=short_pause_timeout,
@@ -157,7 +157,7 @@ class NavigationRewrittenYaml(RewrittenYaml):
             'max_angular_velocity': 0.4, 'max_angular_acceleration': 0.8,
             # 状态格网格上的纯旋转基元可能残留几毫米位移，按 2.5 cm 归为旋转段；
             # 旋转段无位移可消除误差，位置验收放宽到 5 cm 以吸收格心量化。
-            'rotation_distance': 0.025,
+            'rotation_distance': 0.008,
             'rotation_position_tolerance': 0.05,
             # 换向链路：换向点捕获半径与实测过零速度门限。
             'reversal_capture_radius': 0.01, 'reversal_cross_speed': 0.03,

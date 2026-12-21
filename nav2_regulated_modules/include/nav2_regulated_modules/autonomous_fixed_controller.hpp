@@ -263,7 +263,7 @@ private:
   double terminal_log_time_ = -1.0;
   // 旋转段的位置验收半径；节点回退为 0，统一 Lattice 配置传入 0.05 米。
   double rotation_position_tolerance_ = 0.0;
-  double rotation_distance_ = 0.025;
+  double rotation_distance_ = 0.008;
   std::optional<double> blocked_;
   std::optional<double> clear_;
 };

@@ -32,6 +32,47 @@ public:
     {
       return plan;
     }
+    // 同一状态格内的纯旋转结果无法消除起点到目标的厘米级位置差；
+    // 若位置差超过最终验收容差，改造成“按需先对准行驶方向，再短距平移”的路径，终点朝向由终端对准完成。
+    bool pure_rotation = true;
+    for (const auto & pose : plan.poses) {
+      if (std::hypot(
+          pose.pose.position.x - plan.poses.front().pose.position.x,
+          pose.pose.position.y - plan.poses.front().pose.position.y) > 1e-4)
+      {
+        pure_rotation = false;
+        break;
+      }
+    }
+    const double start_goal_distance = std::hypot(
+      goal.pose.position.x - start.pose.position.x,
+      goal.pose.position.y - start.pose.position.y);
+    if (pure_rotation && start_goal_distance > 0.01)
+    {
+      nav_msgs::msg::Path translated;
+      translated.header = plan.header;
+      geometry_msgs::msg::PoseStamped start_pose = start;
+      geometry_msgs::msg::PoseStamped goal_pose = goal;
+      start_pose.header = plan.header;
+      goal_pose.header = plan.header;
+      const double bearing = std::atan2(
+        goal.pose.position.y - start.pose.position.y,
+        goal.pose.position.x - start.pose.position.x);
+      const double start_yaw = tf2::getYaw(start.pose.orientation);
+      if (std::abs(detail::fixedAngle(bearing - start_yaw)) > 1.0)
+      {
+        geometry_msgs::msg::PoseStamped align_pose = start_pose;
+        tf2::Quaternion rotation;
+        rotation.setRPY(0.0, 0.0, bearing);
+        align_pose.pose.orientation = tf2::toMsg(rotation);
+        translated.poses = {start_pose, align_pose, goal_pose};
+      }
+      else
+      {
+        translated.poses = {start_pose, goal_pose};
+      }
+      plan = std::move(translated);
+    }
     // 平滑器会按首段切线重写首点朝向；起点对齐必须使用真实起点朝向。
     if (start.header.frame_id.empty() || plan.header.frame_id.empty() ||
       start.header.frame_id == plan.header.frame_id)
@@ -171,8 +212,9 @@ private:
   // 折返型自证失败即拒绝整条路径，避免把未经复核的朝向交给冻结端。
   void normalizeCusps(nav_msgs::msg::Path & plan)
   {
-    // 默认选项的分段阈值必须与协调器 autonomous_fixed_rotation_distance、控制器 rotation_distance 同值。
-    const detail::CuspNormalizeOptions options;
+    // 分段阈值必须与协调器 autonomous_fixed_rotation_distance、控制器 rotation_distance 同值。
+    detail::CuspNormalizeOptions options;
+    options.rotation_distance = 0.008;
     const auto result = detail::normalizeCuspHeadings(plan, options);
     if (!result.ok)
     {
@@ -283,7 +325,7 @@ private:
         space.freeState(goal_state);
         continue;
       }
-      // 采样间距必须明显大于 splitFixedPath 的 rotation_distance(2.5cm)，
+      // 采样间距必须明显大于 splitFixedPath 的 rotation_distance(0.8cm)，
       // 否则圆弧上相邻点的位移会被误判成纯旋转段。
       const std::size_t steps = static_cast<std::size_t>(
         std::max(2.0, std::ceil(reeds_shepp.length() / 0.05)));
